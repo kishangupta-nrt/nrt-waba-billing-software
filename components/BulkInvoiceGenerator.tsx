@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Papa from 'papaparse';
 import JSZip from 'jszip';
-import { Client, CompanySettings, Invoice, BatchClientRow } from '@/lib/types';
+import { Client, CompanySettings, Invoice, BatchClientRow, BatchLineItem } from '@/lib/types';
 import { InvoiceTemplate } from './InvoiceTemplate';
 import {
   buildBillingPeriodDescription,
@@ -34,6 +34,9 @@ import {
   Printer,
   FolderArchive,
   AlertCircle,
+  Plus,
+  Trash2,
+  RefreshCw,
 } from 'lucide-react';
 
 interface BulkInvoiceGeneratorProps {
@@ -49,6 +52,18 @@ function taxModeFor(stateCode: string, companyStateCode: string) {
   return determineTaxMode(stateCode || '23', companyStateCode || '23');
 }
 
+function getRowItems(row: BatchClientRow, fallbackDesc: string): BatchLineItem[] {
+  if (row.items && row.items.length > 0) return row.items;
+  return [
+    {
+      id: `item_${row.clientId || row.clientName}_0`,
+      description: row.messageType || fallbackDesc,
+      credits: row.credits,
+      rate: row.rate,
+    },
+  ];
+}
+
 function newRowFromClient(
   client: Client,
   companySettings: CompanySettings,
@@ -59,6 +74,7 @@ function newRowFromClient(
   const stateCode = isValidStateCode(client.state_code) ? client.state_code : '23';
   const stateName =
     INDIAN_STATES.find(s => s.code === stateCode)?.name || client.state_name || 'Madhya Pradesh';
+  const defaultRate = Number(client.default_rate ?? companySettings.default_rate ?? 0.365);
 
   return {
     selected: true,
@@ -70,10 +86,18 @@ function newRowFromClient(
     category: client.reference_category || 'General',
     messageType: description,
     credits: 0,
-    rate: Number(client.default_rate ?? companySettings.default_rate ?? 0.365),
+    rate: defaultRate,
     taxMode: taxModeFor(stateCode, companySettings.state_code),
     billingMonth,
     dueOn: formattedDue,
+    items: [
+      {
+        id: `item_${client.id}_${Date.now()}`,
+        description,
+        credits: 0,
+        rate: defaultRate,
+      },
+    ],
   };
 }
 
@@ -115,7 +139,39 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (rows.length > 0 || clients.length === 0) return;
+    if (clients.length === 0) return;
+    setRows(prev => {
+      if (prev.length === 0) {
+        return clients.map(client =>
+          newRowFromClient(
+            client,
+            companySettings,
+            monthValueToLabel(billingMonth),
+            formatDateForDisplay(invoiceDate),
+            billingPeriodDesc
+          )
+        );
+      }
+      // Append newly added directory clients without overwriting existing edits/CSV rows.
+      const existingIds = new Set(prev.map(r => r.clientId).filter(Boolean));
+      const existingNames = new Set(prev.map(r => r.clientName.trim().toLowerCase()));
+      const additions = clients
+        .filter(c => !existingIds.has(c.id) && !existingNames.has(c.name.trim().toLowerCase()))
+        .map(c =>
+          newRowFromClient(
+            c,
+            companySettings,
+            monthValueToLabel(billingMonth),
+            formatDateForDisplay(invoiceDate),
+            billingPeriodDesc
+          )
+        );
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+  }, [clients, companySettings, billingMonth, invoiceDate, billingPeriodDesc]);
+
+  const handleSyncClientsFromDirectory = () => {
+    setError(null);
     setRows(
       clients.map(client =>
         newRowFromClient(
@@ -127,7 +183,7 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
         )
       )
     );
-  }, [clients, rows.length, companySettings, billingMonth, invoiceDate, billingPeriodDesc]);
+  };
 
   const selectedCount = rows.filter(r => r.selected).length;
 
@@ -179,7 +235,99 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
   ) => {
     setRows(prev => {
       const copy = [...prev];
-      copy[index] = { ...copy[index], [field]: value, errorMsg: undefined, voucherNo: undefined };
+      const current = copy[index];
+      const next: BatchClientRow = {
+        ...current,
+        [field]: value,
+        errorMsg: undefined,
+        voucherNo: undefined,
+      };
+      // Keep single-item array synchronized when credits/rate are edited directly
+      if (field === 'credits' || field === 'rate') {
+        const items = [...getRowItems(current, billingPeriodDesc)];
+        if (items.length === 1) {
+          items[0] = {
+            ...items[0],
+            [field]: Number(value) || 0,
+          };
+          next.items = items;
+        }
+      }
+      copy[index] = next;
+      return copy;
+    });
+  };
+
+  const addRowItem = (rowIndex: number) => {
+    setRows(prev => {
+      const copy = [...prev];
+      const row = copy[rowIndex];
+      const currentItems = getRowItems(row, billingPeriodDesc);
+      const nextItems: BatchLineItem[] = [
+        ...currentItems,
+        {
+          id: `item_${rowIndex}_${Date.now()}_${currentItems.length}`,
+          description: buildBillingPeriodDescription(billingMonth, 'Marketing / Service Messages'),
+          credits: 0,
+          rate: Number(row.rate ?? companySettings.default_rate ?? 0.365),
+        },
+      ];
+      copy[rowIndex] = {
+        ...row,
+        items: nextItems,
+        messageType: `${nextItems.length} services itemized`,
+        errorMsg: undefined,
+        voucherNo: undefined,
+      };
+      return copy;
+    });
+  };
+
+  const updateRowItem = (
+    rowIndex: number,
+    itemIndex: number,
+    field: keyof BatchLineItem,
+    value: string | number
+  ) => {
+    setRows(prev => {
+      const copy = [...prev];
+      const row = copy[rowIndex];
+      const items = [...getRowItems(row, billingPeriodDesc)];
+      items[itemIndex] = {
+        ...items[itemIndex],
+        [field]: field === 'description' ? String(value) : Number(value) || 0,
+      };
+      const totalCredits = items.reduce((sum, it) => sum + (Number(it.credits) || 0), 0);
+      copy[rowIndex] = {
+        ...row,
+        items,
+        credits: totalCredits,
+        rate: items.length === 1 ? items[0].rate : row.rate,
+        messageType: items.length === 1 ? items[0].description : `${items.length} services itemized`,
+        errorMsg: undefined,
+        voucherNo: undefined,
+      };
+      return copy;
+    });
+  };
+
+  const removeRowItem = (rowIndex: number, itemIndex: number) => {
+    setRows(prev => {
+      const copy = [...prev];
+      const row = copy[rowIndex];
+      const items = getRowItems(row, billingPeriodDesc);
+      if (items.length <= 1) return prev;
+      const nextItems = items.filter((_, idx) => idx !== itemIndex);
+      const totalCredits = nextItems.reduce((sum, it) => sum + (Number(it.credits) || 0), 0);
+      copy[rowIndex] = {
+        ...row,
+        items: nextItems,
+        credits: totalCredits,
+        rate: nextItems[0]?.rate ?? row.rate,
+        messageType: nextItems.length === 1 ? nextItems[0].description : `${nextItems.length} services itemized`,
+        errorMsg: undefined,
+        voucherNo: undefined,
+      };
       return copy;
     });
   };
@@ -192,9 +340,11 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
     }
     setError(null);
     setRows(prev =>
-      prev.map(r =>
-        r.selected ? { ...r, rate: num, errorMsg: undefined, voucherNo: undefined } : r
-      )
+      prev.map(r => {
+        if (!r.selected) return r;
+        const nextItems = getRowItems(r, billingPeriodDesc).map(it => ({ ...it, rate: num }));
+        return { ...r, rate: num, items: nextItems, errorMsg: undefined, voucherNo: undefined };
+      })
     );
   };
 
@@ -203,13 +353,21 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
       setError('Billing description cannot be empty.');
       return;
     }
+    const clean = billingPeriodDesc.trim();
     setError(null);
     setRows(prev =>
-      prev.map(r =>
-        r.selected
-          ? { ...r, messageType: billingPeriodDesc.trim(), errorMsg: undefined, voucherNo: undefined }
-          : r
-      )
+      prev.map(r => {
+        if (!r.selected) return r;
+        const items = getRowItems(r, clean);
+        const nextItems = items.map((it, idx) => (idx === 0 ? { ...it, description: clean } : it));
+        return {
+          ...r,
+          messageType: nextItems.length === 1 ? clean : `${nextItems.length} services itemized`,
+          items: nextItems,
+          errorMsg: undefined,
+          voucherNo: undefined,
+        };
+      })
     );
   };
 
@@ -240,155 +398,187 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
   };
 
   const handleDownloadSampleCsv = () => {
-    const headers = [
-      'Client Name',
-      'State Name',
-      'State Code',
-      'GSTIN',
-      'Reference Category',
-      'Message Description',
-      'Credits Quantity',
-      'Rate',
-    ];
-    downloadBlob(`${headers.join(',')}\r\n`, 'waba_billing_sample_template.csv', 'text/csv;charset=utf-8;');
+    try {
+      const headers = [
+        'Client Name',
+        'State Name',
+        'State Code',
+        'GSTIN',
+        'Reference Category',
+        'Message Description',
+        'Credits Quantity',
+        'Rate',
+      ];
+      const sampleRows = [
+        ['ABC Healthcare Pvt Ltd', 'Madhya Pradesh', '23', '', 'Health Clinic', 'Utility Messages', '1000', '0.12'],
+        ['ABC Healthcare Pvt Ltd', 'Madhya Pradesh', '23', '', 'Health Clinic', 'Marketing Messages', '2500', '0.85'],
+        ['XYZ Dental Clinic', 'Maharashtra', '27', '', 'Dental', 'Authentication Messages', '500', '0.12'],
+      ];
+      const csvBody = [headers.join(','), ...sampleRows.map(r => r.join(','))].join('\r\n') + '\r\n';
+      downloadBlob(csvBody, 'waba_billing_sample_template.csv', 'text/csv;charset=utf-8;');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to download sample CSV.');
+    }
   };
 
   const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
+    try {
+      const file = event.target.files?.[0];
+      if (!file) return;
 
-    setError(null);
+      setError(null);
 
-    if (file.size > 2 * 1024 * 1024) {
-      setError('CSV file is too large. Keep it under 2 MB.');
-      if (fileInputRef.current) fileInputRef.current.value = '';
-      return;
-    }
+      if (file.size > 2 * 1024 * 1024) {
+        setError('CSV file is too large. Keep it under 2 MB.');
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        return;
+      }
 
-    Papa.parse<Record<string, string>>(file, {
-      header: true,
-      skipEmptyLines: 'greedy',
-      complete: results => {
-        const dataRows = results.data.filter(row => Object.values(row).some(Boolean));
-        if (dataRows.length === 0) {
-          setError('The CSV file has no data rows.');
-          return;
-        }
+      Papa.parse<Record<string, string>>(file, {
+        header: true,
+        skipEmptyLines: 'greedy',
+        complete: results => {
+          try {
+            const dataRows = results.data.filter(row => Object.values(row).some(Boolean));
+            if (dataRows.length === 0) {
+              setError('The CSV file has no data rows.');
+              return;
+            }
 
-        // Group rows by client name to support multi-line invoices per client!
-        const clientGroups = new Map<string, {
-          name: string;
-          stateName: string;
-          stateCode: string;
-          gstin: string;
-          category: string;
-          items: Array<{ description: string; credits: number; rate: number }>;
-        }>();
+            // Group rows by client name to support multi-line invoices per client!
+            const clientGroups = new Map<string, {
+              name: string;
+              stateName: string;
+              stateCode: string;
+              gstin: string;
+              category: string;
+              items: Array<{ description: string; credits: number; rate: number }>;
+            }>();
 
-        for (const row of dataRows) {
-          const rawName = (row['Client Name'] || row['Client'] || row['client_name'] || '').trim();
-          if (!rawName) continue;
+            for (const row of dataRows) {
+              const rawName = (row['Client Name'] || row['Client'] || row['client_name'] || '').trim();
+              if (!rawName) continue;
 
-          const rawStateName = (row['State Name'] || row['State'] || '').trim();
-          const rawStateCode = (row['State Code'] || row['state_code'] || '').trim().padStart(2, '0');
-          const matchedState = INDIAN_STATES.find(
-            state =>
-              state.name.toLowerCase() === rawStateName.toLowerCase() ||
-              state.code === rawStateCode
-          );
-          const stateCode = matchedState?.code || rawStateCode;
-          const stateName = matchedState?.name || rawStateName || 'Madhya Pradesh';
-          const creditsRaw = row['Credits Quantity'] || row['Credits'] || row['Quantity'] || '0';
-          const rateRaw = row['Rate'] || row['rate'] || String(companySettings.default_rate ?? 0.365);
-          const credits = Number(creditsRaw) || 0;
-          const rate = Number(rateRaw) || Number(companySettings.default_rate ?? 0.365);
-          const gstin = (row['GSTIN'] || '').trim().toUpperCase();
-          const category = (row['Reference Category'] || row['Category'] || 'General').trim();
-          const description = (row['Message Description'] || row['Description'] || billingPeriodDesc).trim();
+              const rawStateName = (row['State Name'] || row['State'] || '').trim();
+              const rawStateCode = (row['State Code'] || row['state_code'] || '').trim().padStart(2, '0');
+              const matchedState = INDIAN_STATES.find(
+                state =>
+                  state.name.toLowerCase() === rawStateName.toLowerCase() ||
+                  state.code === rawStateCode
+              );
+              const stateCode = matchedState?.code || rawStateCode;
+              const stateName = matchedState?.name || rawStateName || 'Madhya Pradesh';
+              const creditsRaw = row['Credits Quantity'] || row['Credits'] || row['Quantity'] || '0';
+              const rateRaw = row['Rate'] || row['rate'] || String(companySettings.default_rate ?? 0.365);
+              const credits = Number(creditsRaw);
+              const rate = Number(rateRaw);
+              const safeCredits = Number.isFinite(credits) ? credits : -1;
+              const safeRate = Number.isFinite(rate) ? rate : Number(companySettings.default_rate ?? 0.365);
+              const gstin = (row['GSTIN'] || '').trim().toUpperCase();
+              const category = (row['Reference Category'] || row['Category'] || 'General').trim();
+              const description = (row['Message Description'] || row['Description'] || billingPeriodDesc).trim();
 
-          const key = rawName.toLowerCase();
-          if (!clientGroups.has(key)) {
-            clientGroups.set(key, {
-              name: rawName,
-              stateName,
-              stateCode,
-              gstin,
-              category,
-              items: [{ description, credits, rate }],
+              const key = rawName.toLowerCase();
+              if (!clientGroups.has(key)) {
+                clientGroups.set(key, {
+                  name: rawName,
+                  stateName,
+                  stateCode,
+                  gstin,
+                  category,
+                  items: [{ description, credits: safeCredits, rate: safeRate }],
+                });
+              } else {
+                const group = clientGroups.get(key)!;
+                group.items.push({ description, credits: safeCredits, rate: safeRate });
+                if (gstin && !group.gstin) group.gstin = gstin;
+                if (category !== 'General' && group.category === 'General') group.category = category;
+              }
+            }
+
+            const groupedEntries = Array.from(clientGroups.values());
+            if (groupedEntries.length === 0) {
+              setError('No valid client rows were found. Ensure the "Client Name" column is present.');
+              return;
+            }
+            if (groupedEntries.length > MAX_BATCH) {
+              setError(`CSV contains ${groupedEntries.length} unique clients. The maximum for one batch is ${MAX_BATCH}.`);
+              return;
+            }
+
+            const parsedRows = groupedEntries.map((group, index): BatchClientRow => {
+              const totalCredits = group.items.reduce((acc, it) => acc + (Number(it.credits) || 0), 0);
+              const avgRate = group.items.length > 0 ? group.items[0].rate : Number(companySettings.default_rate ?? 0.365);
+              const gstinCheck = validateGstin(group.gstin, group.stateCode);
+
+              let rowError: string | undefined;
+              if (!isValidStateCode(group.stateCode)) rowError = `Invalid state code "${group.stateCode}".`;
+              else if (group.items.some(it => it.credits < 0 || !Number.isFinite(it.credits))) rowError = 'Credits must be non-negative numbers.';
+              else if (group.items.some(it => it.rate < 0 || !Number.isFinite(it.rate))) rowError = 'Rates must be non-negative numbers.';
+              else if (totalCredits <= 0) rowError = 'Total credits must be greater than zero.';
+              else if (!gstinCheck.valid) rowError = gstinCheck.error;
+
+              const matchedClient = clients.find(
+                c => c.name.toLowerCase() === group.name.toLowerCase()
+              );
+
+              return {
+                selected: true,
+                clientId: matchedClient?.id,
+                clientName: group.name,
+                stateName: group.stateName,
+                stateCode: group.stateCode,
+                gstin: group.gstin,
+                category: group.category,
+                messageType: group.items.length === 1 ? group.items[0].description : `${group.items.length} services itemized`,
+                credits: Math.max(totalCredits, 0),
+                rate: avgRate,
+                taxMode: taxModeFor(group.stateCode, companySettings.state_code),
+                billingMonth: monthValueToLabel(billingMonth),
+                dueOn: formattedInvoiceDate,
+                status: rowError ? 'error' : 'pending',
+                errorMsg: rowError,
+                items: group.items.map((it, itIdx) => ({
+                  id: `csv_it_${index}_${itIdx}_${Date.now()}`,
+                  description: it.description,
+                  credits: Math.max(it.credits, 0),
+                  rate: Math.max(it.rate, 0),
+                })),
+              };
             });
-          } else {
-            const group = clientGroups.get(key)!;
-            group.items.push({ description, credits, rate });
-            if (gstin && !group.gstin) group.gstin = gstin;
-            if (category !== 'General' && group.category === 'General') group.category = category;
+
+            setRows(parsedRows);
+            const invalidCount = parsedRows.filter(row => row.errorMsg).length;
+            if (invalidCount > 0) {
+              setError(`${invalidCount} row(s) have validation errors. Fix them before generating.`);
+            }
+          } catch (err) {
+            setError(err instanceof Error ? err.message : 'Unable to process parsed CSV data.');
           }
-        }
-
-        const groupedEntries = Array.from(clientGroups.values());
-        if (groupedEntries.length > MAX_BATCH) {
-          setError(`CSV contains ${groupedEntries.length} unique clients. The maximum for one batch is ${MAX_BATCH}.`);
-          return;
-        }
-
-        const parsedRows = groupedEntries.map((group, index): BatchClientRow => {
-          const totalCredits = group.items.reduce((acc, it) => acc + it.credits, 0);
-          const avgRate = group.items.length > 0 ? group.items[0].rate : Number(companySettings.default_rate ?? 0.365);
-          const gstinCheck = validateGstin(group.gstin, group.stateCode);
-
-          let rowError: string | undefined;
-          if (!isValidStateCode(group.stateCode)) rowError = `Invalid state code "${group.stateCode}".`;
-          else if (totalCredits <= 0) rowError = 'Total credits must be greater than zero.';
-          else if (!gstinCheck.valid) rowError = gstinCheck.error;
-
-          // Check if client exists in client directory
-          const matchedClient = clients.find(
-            c => c.name.toLowerCase() === group.name.toLowerCase()
-          );
-
-          return {
-            selected: true,
-            clientId: matchedClient?.id,
-            clientName: group.name,
-            stateName: group.stateName,
-            stateCode: group.stateCode,
-            gstin: group.gstin,
-            category: group.category,
-            messageType: group.items.length === 1 ? group.items[0].description : `${group.items.length} services itemized`,
-            credits: totalCredits,
-            rate: avgRate,
-            taxMode: taxModeFor(group.stateCode, companySettings.state_code),
-            billingMonth: monthValueToLabel(billingMonth),
-            dueOn: formattedInvoiceDate,
-            status: rowError ? 'error' : 'pending',
-            errorMsg: rowError,
-            items: group.items.map((it, itIdx) => ({
-              id: `csv_it_${index}_${itIdx}_${Date.now()}`,
-              description: it.description,
-              credits: it.credits,
-              rate: it.rate,
-            })),
-          };
-        });
-
-        setRows(parsedRows);
-        const invalidCount = parsedRows.filter(row => row.errorMsg).length;
-        if (invalidCount > 0) {
-          setError(`${invalidCount} row(s) have validation errors. Fix them before generating.`);
-        }
-      },
-      error: err => {
-        setError(`Failed to parse CSV file: ${err.message}`);
-      },
-    });
-
-    if (fileInputRef.current) fileInputRef.current.value = '';
+        },
+        error: err => {
+          setError(`Failed to parse CSV file: ${err.message}`);
+        },
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to read uploaded file.');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
   };
 
   const rowValidationError = (row: BatchClientRow): string | null => {
     if (!row.clientName.trim()) return 'Client name is required.';
     if (!isValidStateCode(row.stateCode)) return `Invalid state code "${row.stateCode}".`;
-    if (!Number.isFinite(row.credits) || row.credits <= 0) return 'Credits must be greater than zero.';
-    if (!Number.isFinite(row.rate) || row.rate < 0) return 'Rate must be non-negative.';
+    const items = getRowItems(row, billingPeriodDesc);
+    if (items.some(it => !Number.isFinite(it.credits) || it.credits < 0)) {
+      return 'Item credits must be non-negative.';
+    }
+    if (items.some(it => !Number.isFinite(it.rate) || it.rate < 0)) {
+      return 'Item rates must be non-negative.';
+    }
+    const totalCredits = items.reduce((sum, it) => sum + (Number(it.credits) || 0), 0);
+    if (totalCredits <= 0) return 'Credits must be greater than zero.';
     const gstinCheck = validateGstin(row.gstin, row.stateCode);
     if (!gstinCheck.valid) return gstinCheck.error || 'GSTIN is invalid.';
     const expected = taxModeFor(row.stateCode, companySettings.state_code);
@@ -642,6 +832,17 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             <button
+              type="button"
+              onClick={handleSyncClientsFromDirectory}
+              className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-lg border border-slate-300 transition-colors"
+              title="Reload clients from Client Directory"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-slate-600" />
+              <span>Sync Clients</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleDownloadSampleCsv}
               className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-lg border border-slate-300 transition-colors"
             >
@@ -650,6 +851,7 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
             </button>
 
             <button
+              type="button"
               onClick={() => fileInputRef.current?.click()}
               className="flex items-center gap-1.5 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 px-3.5 py-2 rounded-lg shadow-sm transition-colors"
             >
@@ -805,35 +1007,22 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                 </tr>
               ) : (
                 rows.map((row, index) => {
-                  const itemsToCalc = (row.items && row.items.length > 0)
-                    ? row.items.map((it, itIdx) => ({
-                        id: `row_${index}_${itIdx}`,
-                        sl_no: itIdx + 1,
-                        service_title: 'WhatsApp Business API',
-                        service_description: it.description,
-                        hsn_sac: companySettings.default_hsn || '998314',
-                        due_on: formattedInvoiceDate,
-                        quantity: it.credits,
-                        rate: it.rate,
-                        per: 'NOS',
-                        amount: Number((it.credits * it.rate).toFixed(4)),
-                      }))
-                    : [
-                        {
-                          id: `row_${index}`,
-                          sl_no: 1,
-                          service_title: 'WhatsApp Business API',
-                          service_description: row.messageType,
-                          hsn_sac: companySettings.default_hsn || '998314',
-                          due_on: formattedInvoiceDate,
-                          quantity: row.credits,
-                          rate: row.rate,
-                          per: 'NOS',
-                          amount: Number((row.credits * row.rate).toFixed(4)),
-                        },
-                      ];
+                  const rowItems = getRowItems(row, billingPeriodDesc);
+                  const itemsToCalc = rowItems.map((it, itIdx) => ({
+                    id: it.id || `row_${index}_${itIdx}`,
+                    sl_no: itIdx + 1,
+                    service_title: 'WhatsApp Business API',
+                    service_description: it.description,
+                    hsn_sac: companySettings.default_hsn || '998314',
+                    due_on: formattedInvoiceDate,
+                    quantity: it.credits,
+                    rate: it.rate,
+                    per: 'NOS',
+                    amount: Number((it.credits * it.rate).toFixed(4)),
+                  }));
                   const calc = calculateInvoiceTotals(itemsToCalc, row.taxMode);
                   const rowError = row.errorMsg || rowValidationError(row);
+                  const gstinWarning = validateGstin(row.gstin, row.stateCode).warning;
 
                   return (
                     <tr
@@ -867,24 +1056,72 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                           {row.gstin && (
                             <span className="font-mono text-slate-600 break-all">GST: {row.gstin}</span>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => addRowItem(index)}
+                            className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-orange-600 hover:text-orange-800 bg-orange-50 hover:bg-orange-100 px-1.5 py-0.5 rounded border border-orange-200"
+                            title="Add another line item for this client"
+                          >
+                            <Plus className="w-2.5 h-2.5" />
+                            Add Item
+                          </button>
                         </div>
-                        {row.items && row.items.length > 1 && (
-                          <div className="mt-1.5 space-y-1 bg-slate-50 border border-slate-200 rounded p-1.5 text-[10.5px]">
-                            <span className="font-semibold text-slate-700 block">Itemized lines ({row.items.length}):</span>
-                            {row.items.map((it, itIdx) => (
-                              <div key={it.id || itIdx} className="flex justify-between text-slate-600 font-mono">
-                                <span className="truncate max-w-[130px]">{it.description}:</span>
-                                <span>{it.credits} @ ₹{it.rate}</span>
+
+                        {rowItems.length > 1 && (
+                          <div className="mt-2 space-y-1.5 bg-slate-50 border border-slate-200 rounded p-2 text-[10.5px]">
+                            <span className="font-semibold text-slate-700 block">
+                              Itemized lines ({rowItems.length})
+                            </span>
+                            {rowItems.map((it, itIdx) => (
+                              <div key={it.id || itIdx} className="grid grid-cols-12 gap-1 items-center">
+                                <input
+                                  type="text"
+                                  value={it.description}
+                                  onChange={(e) => updateRowItem(index, itIdx, 'description', e.target.value)}
+                                  placeholder="Description"
+                                  aria-label={`Item ${itIdx + 1} description`}
+                                  className="col-span-6 rounded border border-slate-300 px-1.5 py-0.5 text-[10px] bg-white"
+                                />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  value={it.credits}
+                                  onChange={(e) => updateRowItem(index, itIdx, 'credits', e.target.value)}
+                                  aria-label={`Item ${itIdx + 1} credits`}
+                                  className="col-span-3 rounded border border-slate-300 px-1 py-0.5 text-[10px] font-mono text-right bg-white"
+                                />
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.0001"
+                                  value={it.rate}
+                                  onChange={(e) => updateRowItem(index, itIdx, 'rate', e.target.value)}
+                                  aria-label={`Item ${itIdx + 1} rate`}
+                                  className="col-span-2 rounded border border-slate-300 px-1 py-0.5 text-[10px] font-mono text-right bg-white"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => removeRowItem(index, itIdx)}
+                                  aria-label={`Remove item ${itIdx + 1}`}
+                                  className="col-span-1 text-red-500 hover:text-red-700 flex justify-center"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
                               </div>
                             ))}
                           </div>
                         )}
+
                         <div className="mt-1">
                           <span className="text-[9.5px] font-mono font-bold text-orange-700 bg-orange-100/70 border border-orange-200/90 px-1.5 py-0.5 rounded inline-flex items-center gap-1">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
                             PI preview: {row.voucherNo || previewPiNumbers.get(index) || '—'}
                           </span>
                         </div>
+                        {gstinWarning && (
+                          <p className="mt-1 text-[10px] font-medium text-amber-700">{gstinWarning}</p>
+                        )}
                         {rowError && (
                           <p className="mt-1 text-[10px] font-medium text-red-600">{rowError}</p>
                         )}
@@ -932,27 +1169,42 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                       </td>
 
                       <td className="p-2.5 text-right">
-                        <input
-                          type="number"
-                          min="0"
-                          step="any"
-                          value={row.credits}
-                          onChange={(e) => updateRow(index, 'credits', Number(e.target.value) || 0)}
-                          aria-label={`Credits row ${index + 1}`}
-                          className="w-24 max-w-full text-right font-mono font-bold text-slate-800 border border-slate-300 rounded p-1 text-xs focus:ring-1 focus:ring-orange-500 focus:outline-none"
-                        />
+                        {rowItems.length > 1 ? (
+                          <div className="text-xs font-mono font-bold text-slate-800 py-1">
+                            {calc.totalQuantity.toLocaleString()}
+                            <span className="block text-[9.5px] font-sans font-normal text-slate-500">
+                              {rowItems.length} items
+                            </span>
+                          </div>
+                        ) : (
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            value={rowItems[0].credits}
+                            onChange={(e) => updateRow(index, 'credits', Number(e.target.value) || 0)}
+                            aria-label={`Credits row ${index + 1}`}
+                            className="w-24 max-w-full text-right font-mono font-bold text-slate-800 border border-slate-300 rounded p-1 text-xs focus:ring-1 focus:ring-orange-500 focus:outline-none"
+                          />
+                        )}
                       </td>
 
                       <td className="p-2.5 text-right">
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.0001"
-                          value={row.rate}
-                          onChange={(e) => updateRow(index, 'rate', Number(e.target.value) || 0)}
-                          aria-label={`Rate row ${index + 1}`}
-                          className="w-20 max-w-full text-right font-mono font-bold text-orange-700 border border-slate-300 rounded p-1 text-xs focus:ring-1 focus:ring-orange-500 focus:outline-none"
-                        />
+                        {rowItems.length > 1 ? (
+                          <span className="text-[10.5px] font-mono font-semibold text-orange-700">
+                            Itemized
+                          </span>
+                        ) : (
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.0001"
+                            value={rowItems[0].rate}
+                            onChange={(e) => updateRow(index, 'rate', Number(e.target.value) || 0)}
+                            aria-label={`Rate row ${index + 1}`}
+                            className="w-20 max-w-full text-right font-mono font-bold text-orange-700 border border-slate-300 rounded p-1 text-xs focus:ring-1 focus:ring-orange-500 focus:outline-none"
+                          />
+                        )}
                       </td>
 
                       <td className="p-2.5 text-right font-mono text-[11px]">
@@ -986,19 +1238,20 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
             </p>
           ) : (
             rows.map((row, index) => {
-              const item = {
-                id: `row_mobile_${index}`,
-                sl_no: 1,
+              const rowItems = getRowItems(row, billingPeriodDesc);
+              const itemsToCalc = rowItems.map((it, itIdx) => ({
+                id: it.id || `row_mobile_${index}_${itIdx}`,
+                sl_no: itIdx + 1,
                 service_title: 'WhatsApp Business API',
-                service_description: row.messageType,
+                service_description: it.description,
                 hsn_sac: companySettings.default_hsn || '998314',
                 due_on: formattedInvoiceDate,
-                quantity: row.credits,
-                rate: row.rate,
+                quantity: it.credits,
+                rate: it.rate,
                 per: 'NOS',
-                amount: Number((row.credits * row.rate).toFixed(4)),
-              };
-              const calc = calculateInvoiceTotals([item], row.taxMode);
+                amount: Number((it.credits * it.rate).toFixed(4)),
+              }));
+              const calc = calculateInvoiceTotals(itemsToCalc, row.taxMode);
               const rowError = row.errorMsg || rowValidationError(row);
 
               return (
@@ -1027,6 +1280,14 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                           GST: {row.gstin}
                         </div>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => addRowItem(index)}
+                        className="mt-1 inline-flex items-center gap-0.5 text-[10px] font-semibold text-orange-600 bg-orange-50 px-1.5 py-0.5 rounded border border-orange-200"
+                      >
+                        <Plus className="w-2.5 h-2.5" />
+                        Add Item
+                      </button>
                     </div>
                   </div>
 
@@ -1075,32 +1336,76 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                       </span>
                     </div>
 
-                    <div>
-                      <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                        Credits
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="any"
-                        value={row.credits}
-                        onChange={(e) => updateRow(index, 'credits', Number(e.target.value) || 0)}
-                        className="w-full text-xs font-mono font-bold rounded border border-slate-300 p-1.5"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                        Rate (₹)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.0001"
-                        value={row.rate}
-                        onChange={(e) => updateRow(index, 'rate', Number(e.target.value) || 0)}
-                        className="w-full text-xs font-mono font-bold text-orange-700 rounded border border-slate-300 p-1.5"
-                      />
-                    </div>
+                    {rowItems.length === 1 ? (
+                      <>
+                        <div>
+                          <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                            Credits
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            value={rowItems[0].credits}
+                            onChange={(e) => updateRow(index, 'credits', Number(e.target.value) || 0)}
+                            className="w-full text-xs font-mono font-bold rounded border border-slate-300 p-1.5"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                            Rate (₹)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.0001"
+                            value={rowItems[0].rate}
+                            onChange={(e) => updateRow(index, 'rate', Number(e.target.value) || 0)}
+                            className="w-full text-xs font-mono font-bold text-orange-700 rounded border border-slate-300 p-1.5"
+                          />
+                        </div>
+                      </>
+                    ) : (
+                      <div className="col-span-2 space-y-1.5 bg-white border border-slate-200 rounded p-2">
+                        <span className="text-[10px] font-semibold text-slate-700 block">
+                          Itemized lines ({rowItems.length})
+                        </span>
+                        {rowItems.map((it, itIdx) => (
+                          <div key={it.id || itIdx} className="grid grid-cols-12 gap-1 items-center">
+                            <input
+                              type="text"
+                              value={it.description}
+                              onChange={(e) => updateRowItem(index, itIdx, 'description', e.target.value)}
+                              className="col-span-5 rounded border border-slate-300 px-1.5 py-1 text-[10px]"
+                            />
+                            <input
+                              type="number"
+                              min="0"
+                              step="any"
+                              value={it.credits}
+                              onChange={(e) => updateRowItem(index, itIdx, 'credits', e.target.value)}
+                              className="col-span-3 rounded border border-slate-300 px-1 py-1 text-[10px] font-mono text-right"
+                            />
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.0001"
+                              value={it.rate}
+                              onChange={(e) => updateRowItem(index, itIdx, 'rate', e.target.value)}
+                              className="col-span-3 rounded border border-slate-300 px-1 py-1 text-[10px] font-mono text-right"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => removeRowItem(index, itIdx)}
+                              aria-label={`Remove item ${itIdx + 1}`}
+                              className="col-span-1 text-red-500 flex justify-center"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="rounded-lg bg-white border border-slate-200 p-2 text-[11px] font-mono space-y-1">

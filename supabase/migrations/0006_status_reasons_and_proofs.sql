@@ -153,9 +153,9 @@ begin
         billed_amount = new.total_amount,
         tax_mode = new.tax_mode,
         billed = true,
-        status = 'billed',
-        status_reason = null,
-        payment_proof_url = null,
+        status = case when new.status = 'Paid' then 'paid' else 'billed' end,
+        status_reason = case when new.status = 'Paid' then new.payment_notes else null end,
+        payment_proof_url = case when new.status = 'Paid' then new.payment_proof_url else null end,
         invoice_voucher_no = new.voucher_no,
         invoice_id = new.id,
         due_date = new.due_date,
@@ -166,11 +166,15 @@ begin
       id, client_id, client_name, month, year,
       utility_credits, marketing_credits, service_credits, auth_credits,
       total_credits, rate_applied, billed_amount, tax_mode, billed, status,
+      status_reason, payment_proof_url,
       invoice_voucher_no, invoice_id, due_date, updated_at
     ) values (
       'usage_' || new.id, new.client_id, new.buyer_name, v_month, v_year,
       new.total_quantity, 0, 0, 0,
-      new.total_quantity, round(v_rate, 4), new.total_amount, new.tax_mode, true, 'billed',
+      new.total_quantity, round(v_rate, 4), new.total_amount, new.tax_mode, true,
+      case when new.status = 'Paid' then 'paid' else 'billed' end,
+      case when new.status = 'Paid' then new.payment_notes else null end,
+      case when new.status = 'Paid' then new.payment_proof_url else null end,
       new.voucher_no, new.id, new.due_date, now()
     )
     on conflict (invoice_id) where invoice_id is not null do update set
@@ -184,9 +188,9 @@ begin
       billed_amount = excluded.billed_amount,
       tax_mode = excluded.tax_mode,
       billed = true,
-      status = 'billed',
-      status_reason = null,
-      payment_proof_url = null,
+      status = excluded.status,
+      status_reason = excluded.status_reason,
+      payment_proof_url = excluded.payment_proof_url,
       invoice_voucher_no = excluded.invoice_voucher_no,
       due_date = excluded.due_date,
       updated_at = now();

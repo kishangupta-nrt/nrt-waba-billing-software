@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, Loader2, Lock, ShieldCheck } from 'lucide-react';
+import { AlertCircle, Eye, EyeOff, Loader2, Lock, ShieldCheck } from 'lucide-react';
 import { getSupabase, getSupabaseCredentials } from '@/lib/supabase';
 import { getCurrentUser, signInWithPassword } from '@/lib/auth';
 
@@ -11,41 +11,50 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [status, setStatus] = useState<AuthStatus>('loading');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    const credentials = getSupabaseCredentials();
-    const authDisabled = process.env.NEXT_PUBLIC_AUTH_ENABLED === 'false';
-    const supabase = getSupabase();
+    try {
+      const credentials = getSupabaseCredentials();
+      const authDisabled = process.env.NEXT_PUBLIC_AUTH_ENABLED === 'false';
+      const supabase = getSupabase();
 
-    if (!credentials || !supabase) {
-      setStatus(process.env.NODE_ENV === 'production' && !authDisabled ? 'misconfigured' : 'disabled');
-      return;
+      if (!credentials || !supabase) {
+        setStatus(process.env.NODE_ENV === 'production' && !authDisabled ? 'misconfigured' : 'disabled');
+        return;
+      }
+
+      if (authDisabled) {
+        setStatus('disabled');
+        return;
+      }
+
+      let mounted = true;
+
+      const loadUser = async () => {
+        try {
+          const user = await getCurrentUser();
+          if (mounted) setStatus(user ? 'authenticated' : 'anonymous');
+        } catch {
+          if (mounted) setStatus('anonymous');
+        }
+      };
+
+      loadUser();
+
+      const { data: subscription } = supabase.auth.onAuthStateChange((_event, session) => {
+        if (mounted) setStatus(session ? 'authenticated' : 'anonymous');
+      });
+
+      return () => {
+        mounted = false;
+        subscription.subscription.unsubscribe();
+      };
+    } catch {
+      setStatus('anonymous');
     }
-
-    if (authDisabled) {
-      setStatus('disabled');
-      return;
-    }
-
-    let mounted = true;
-
-    const loadUser = async () => {
-      const user = await getCurrentUser();
-      if (mounted) setStatus(user ? 'authenticated' : 'anonymous');
-    };
-
-    loadUser();
-
-    const { data: subscription } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (mounted) setStatus(session ? 'authenticated' : 'anonymous');
-    });
-
-    return () => {
-      mounted = false;
-      subscription.subscription.unsubscribe();
-    };
   }, []);
 
   const handleSubmit = async (event: React.FormEvent) => {
@@ -120,18 +129,33 @@ export const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </div>
 
           <div>
-            <label className="block text-[11px] font-semibold text-slate-600 mb-1">Password</label>
+            <label htmlFor="auth-password" className="block text-[11px] font-semibold text-slate-600 mb-1">
+              Password
+            </label>
             <div className="relative">
-              <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+              <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5 pointer-events-none" />
               <input
-                type="password"
+                id="auth-password"
+                type={showPassword ? 'text' : 'password'}
                 autoComplete="current-password"
                 required
                 value={password}
-                onChange={(event) => setPassword(event.target.value)}
-                className="w-full text-xs rounded-lg border border-slate-300 pl-8 pr-2 py-2 focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  if (error) setError(null);
+                }}
+                className="w-full text-xs rounded-lg border border-slate-300 pl-8 pr-9 py-2 focus:ring-2 focus:ring-orange-500 focus:outline-none"
                 placeholder="••••••••"
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                title={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-2 top-1.5 p-1 rounded text-slate-400 hover:text-slate-600 focus:outline-none focus:ring-2 focus:ring-orange-500"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
             </div>
           </div>
 

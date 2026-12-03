@@ -20,6 +20,8 @@ import {
   RefreshCw,
   ExternalLink,
   AlertCircle,
+  Eye,
+  EyeOff,
   X,
 } from 'lucide-react';
 
@@ -47,6 +49,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [copiedSql, setCopiedSql] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [showSupabaseKey, setShowSupabaseKey] = useState(false);
 
   const [supabaseUrl, setSupabaseUrl] = useState(() => {
     if (typeof window !== 'undefined') {
@@ -175,22 +178,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       return;
     }
 
-    localStorage.setItem('custom_supabase_url', cleanUrl);
-    localStorage.setItem('custom_supabase_key', cleanKey);
-    resetSupabaseClient();
-    await handleRefresh();
-    setSavedSuccess(true);
-    setTimeout(() => setSavedSuccess(false), 3000);
+    try {
+      localStorage.setItem('custom_supabase_url', cleanUrl);
+      localStorage.setItem('custom_supabase_key', cleanKey);
+      resetSupabaseClient();
+      await handleRefresh();
+      setSavedSuccess(true);
+      setTimeout(() => setSavedSuccess(false), 3000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save Supabase settings.');
+    }
   };
 
   const handleResetSupabaseConfig = async () => {
     if (typeof window === 'undefined') return;
-    localStorage.removeItem('custom_supabase_url');
-    localStorage.removeItem('custom_supabase_key');
-    resetSupabaseClient();
-    setSupabaseUrl(config.supabaseUrl);
-    setSupabaseKey(config.supabaseAnonKey);
-    await handleRefresh();
+    setError(null);
+    try {
+      localStorage.removeItem('custom_supabase_url');
+      localStorage.removeItem('custom_supabase_key');
+      resetSupabaseClient();
+      setSupabaseUrl(config.supabaseUrl);
+      setSupabaseKey(config.supabaseAnonKey);
+      await handleRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reset Supabase settings.');
+    }
   };
 
   const handleCopySql = async () => {
@@ -296,6 +308,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                   {!gstinCheck.valid && (
                     <p className="mt-1 text-[10px] font-medium text-red-600">{gstinCheck.error}</p>
+                  )}
+                  {gstinCheck.valid && gstinCheck.warning && (
+                    <p className="mt-1 text-[10px] font-medium text-amber-700">{gstinCheck.warning}</p>
                   )}
                 </div>
 
@@ -608,13 +623,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <label htmlFor="supabase-key" className="block text-xs font-semibold text-slate-700 mb-1">
                       Supabase Public / Publishable Key
                     </label>
-                    <input
-                      id="supabase-key"
-                      type="password"
-                      value={supabaseKey}
-                      onChange={(e) => setSupabaseKey(e.target.value)}
-                      className="w-full text-xs rounded-lg border border-slate-300 p-2 font-mono"
-                    />
+                    <div className="relative">
+                      <input
+                        id="supabase-key"
+                        type={showSupabaseKey ? 'text' : 'password'}
+                        value={supabaseKey}
+                        onChange={(e) => setSupabaseKey(e.target.value)}
+                        className="w-full text-xs rounded-lg border border-slate-300 p-2 pr-9 font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSupabaseKey((prev) => !prev)}
+                        aria-label={showSupabaseKey ? 'Hide key' : 'Show key'}
+                        className="absolute right-2 top-1.5 p-1 text-slate-400 hover:text-slate-600"
+                      >
+                        {showSupabaseKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                   </div>
                 </>
               )}
@@ -647,8 +672,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <button
                   onClick={async () => {
-                    await signOut();
-                    window.location.reload();
+                    try {
+                      await signOut();
+                      window.location.reload();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'Unable to sign out.');
+                    }
                   }}
                   className="flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold py-2 px-4 rounded-lg border border-slate-300"
                 >

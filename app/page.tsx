@@ -8,6 +8,7 @@ import { MonthlyHistory } from '@/components/MonthlyHistory';
 import { ClientManager } from '@/components/ClientManager';
 import { SettingsModal } from '@/components/SettingsModal';
 import { AuthGate } from '@/components/AuthGate';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { db } from '@/lib/db';
 import { api, ApiError } from '@/lib/api';
 import { config } from '@/lib/config';
@@ -166,125 +167,133 @@ function BillingDashboard() {
   };
 
   const handleRepeatInvoice = (invoice: Invoice) => {
-    const today = todayDateValue();
-    const nextVoucher = generateNextUniquePiNumber(
-      invoices,
-      companySettings.voucher_prefix || 'NRT/PI/',
-      today,
-      companySettings.current_voucher_seq || 242
-    );
+    try {
+      const today = todayDateValue();
+      const nextVoucher = generateNextUniquePiNumber(
+        invoices,
+        companySettings.voucher_prefix || 'NRT/PI/',
+        today,
+        companySettings.current_voucher_seq || 242
+      );
 
-    setSelectedInvoiceForEdit({
-      ...invoice,
-      id: `inv_draft_${Date.now()}`,
-      voucher_no: nextVoucher,
-      buyer_order_no: nextVoucher,
-      invoice_date: today,
-      formatted_date: formatDateForDisplay(today),
-      due_date: today,
-      billing_month: monthValueToLabel(currentMonthValue()),
-      status: 'Draft',
-      created_at: new Date().toISOString(),
-    });
-    setActiveTab('single');
+      setSelectedInvoiceForEdit({
+        ...invoice,
+        id: `inv_draft_${Date.now()}`,
+        voucher_no: nextVoucher,
+        buyer_order_no: nextVoucher,
+        invoice_date: today,
+        formatted_date: formatDateForDisplay(today),
+        due_date: today,
+        billing_month: monthValueToLabel(currentMonthValue()),
+        status: 'Draft',
+        created_at: new Date().toISOString(),
+      });
+      setActiveTab('single');
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to repeat invoice.');
+    }
   };
 
   // Quick jump from Monthly Usage table to Single Invoice Generator.
   // The database trigger converts the matching pending usage row into a billed row.
   const handleGenerateInvoiceFromUsage = (usage: MonthlyCreditUsage) => {
-    const client = clients.find(c => c.id === usage.client_id || c.name === usage.client_name);
-    const today = todayDateValue();
-    const monthIndex = [
-      'January', 'February', 'March', 'April', 'May', 'June',
-      'July', 'August', 'September', 'October', 'November', 'December',
-    ].indexOf(usage.month);
-    const monthValue =
-      monthIndex >= 0
-        ? `${usage.year}-${String(monthIndex + 1).padStart(2, '0')}`
-        : `${usage.year}-01`;
-    const periodLabel = buildBillingPeriodDescription(monthValue);
-    const rate = Number(usage.rate_applied) || companySettings.default_rate || 0.365;
-    const hsn = companySettings.default_hsn || '998314';
-    const dueFormatted = formatDateForDisplay(today);
+    try {
+      const client = clients.find(c => c.id === usage.client_id || c.name === usage.client_name);
+      const today = todayDateValue();
+      const monthIndex = [
+        'January', 'February', 'March', 'April', 'May', 'June',
+        'July', 'August', 'September', 'October', 'November', 'December',
+      ].indexOf(usage.month);
+      const monthValue =
+        monthIndex >= 0
+          ? `${usage.year}-${String(monthIndex + 1).padStart(2, '0')}`
+          : `${usage.year}-01`;
+      const periodLabel = buildBillingPeriodDescription(monthValue);
+      const rate = Number(usage.rate_applied) || companySettings.default_rate || 0.365;
+      const hsn = companySettings.default_hsn || '998314';
+      const dueFormatted = formatDateForDisplay(today);
 
-    // Multi-category breakdown: generate itemized rows if separate categories exist
-    const categories = [
-      { name: 'Utility Messages', qty: Number(usage.utility_credits || 0) },
-      { name: 'Marketing Messages', qty: Number(usage.marketing_credits || 0) },
-      { name: 'Service Messages', qty: Number(usage.service_credits || 0) },
-      { name: 'Authentication Messages', qty: Number(usage.auth_credits || 0) },
-    ].filter(cat => cat.qty > 0);
+      // Multi-category breakdown: generate itemized rows if separate categories exist
+      const categories = [
+        { name: 'Utility Messages', qty: Number(usage.utility_credits || 0) },
+        { name: 'Marketing Messages', qty: Number(usage.marketing_credits || 0) },
+        { name: 'Service Messages', qty: Number(usage.service_credits || 0) },
+        { name: 'Authentication Messages', qty: Number(usage.auth_credits || 0) },
+      ].filter(cat => cat.qty > 0);
 
-    const items = categories.length > 0
-      ? categories.map((cat, idx) => ({
-          id: `item_${Date.now()}_${idx}`,
-          sl_no: idx + 1,
-          service_title: `WhatsApp Business API - ${cat.name}`,
-          service_description: periodLabel,
-          hsn_sac: hsn,
-          due_on: dueFormatted,
-          quantity: cat.qty,
-          rate: rate,
-          per: 'NOS',
-          amount: Number((cat.qty * rate).toFixed(4)),
-        }))
-      : [
-          {
-            id: `item_${Date.now()}`,
-            sl_no: 1,
-            service_title: 'WhatsApp Business API',
+      const items = categories.length > 0
+        ? categories.map((cat, idx) => ({
+            id: `item_${Date.now()}_${idx}`,
+            sl_no: idx + 1,
+            service_title: `WhatsApp Business API - ${cat.name}`,
             service_description: periodLabel,
             hsn_sac: hsn,
             due_on: dueFormatted,
-            quantity: Number(usage.total_credits) || 0,
+            quantity: cat.qty,
             rate: rate,
             per: 'NOS',
-            amount: Number(((Number(usage.total_credits) || 0) * rate).toFixed(4)),
-          },
-        ];
+            amount: Number((cat.qty * rate).toFixed(4)),
+          }))
+        : [
+            {
+              id: `item_${Date.now()}`,
+              sl_no: 1,
+              service_title: 'WhatsApp Business API',
+              service_description: periodLabel,
+              hsn_sac: hsn,
+              due_on: dueFormatted,
+              quantity: Number(usage.total_credits) || 0,
+              rate: rate,
+              per: 'NOS',
+              amount: Number(((Number(usage.total_credits) || 0) * rate).toFixed(4)),
+            },
+          ];
 
-    const totals = calculateInvoiceTotals(items, usage.tax_mode);
+      const totals = calculateInvoiceTotals(items, usage.tax_mode);
 
-    const uniqueVoucherNo = generateNextUniquePiNumber(
-      invoices,
-      companySettings.voucher_prefix || 'NRT/PI/',
-      today,
-      companySettings.current_voucher_seq || 242
-    );
+      const uniqueVoucherNo = generateNextUniquePiNumber(
+        invoices,
+        companySettings.voucher_prefix || 'NRT/PI/',
+        today,
+        companySettings.current_voucher_seq || 242
+      );
 
-    const draftInvoice: Invoice = {
-      id: `inv_draft_${Date.now()}`,
-      voucher_no: uniqueVoucherNo,
-      invoice_type: 'Proforma Invoice',
-      invoice_date: today,
-      formatted_date: dueFormatted,
-      due_date: today,
-      buyer_name: usage.client_name,
-      buyer_state_name: client?.state_name || 'Madhya Pradesh',
-      buyer_state_code: client?.state_code || '23',
-      buyer_gstin: client?.gstin || '',
-      buyer_order_no: uniqueVoucherNo,
-      other_references: client?.reference_category || 'Health Clinic',
-      tax_mode: usage.tax_mode,
-      client_id: client?.id,
-      items,
-      subtotal: totals.subtotal,
-      cgst_rate: totals.cgstRate,
-      cgst_amount: totals.cgstAmount,
-      sgst_rate: totals.sgstRate,
-      sgst_amount: totals.sgstAmount,
-      igst_rate: totals.igstRate,
-      igst_amount: totals.igstAmount,
-      total_amount: totals.totalAmount,
-      total_quantity: totals.totalQuantity,
-      round_off: totals.roundOff,
-      amount_in_words: '',
-      billing_month: `${usage.month} ${usage.year}`,
-      status: 'Draft',
-    };
+      const draftInvoice: Invoice = {
+        id: `inv_draft_${Date.now()}`,
+        voucher_no: uniqueVoucherNo,
+        invoice_type: 'Proforma Invoice',
+        invoice_date: today,
+        formatted_date: dueFormatted,
+        due_date: today,
+        buyer_name: usage.client_name,
+        buyer_state_name: client?.state_name || 'Madhya Pradesh',
+        buyer_state_code: client?.state_code || '23',
+        buyer_gstin: client?.gstin || '',
+        buyer_order_no: uniqueVoucherNo,
+        other_references: client?.reference_category || 'Health Clinic',
+        tax_mode: usage.tax_mode,
+        client_id: client?.id,
+        items,
+        subtotal: totals.subtotal,
+        cgst_rate: totals.cgstRate,
+        cgst_amount: totals.cgstAmount,
+        sgst_rate: totals.sgstRate,
+        sgst_amount: totals.sgstAmount,
+        igst_rate: totals.igstRate,
+        igst_amount: totals.igstAmount,
+        total_amount: totals.totalAmount,
+        total_quantity: totals.totalQuantity,
+        round_off: totals.roundOff,
+        amount_in_words: '',
+        billing_month: `${usage.month} ${usage.year}`,
+        status: 'Draft',
+      };
 
-    setSelectedInvoiceForEdit(draftInvoice);
-    setActiveTab('single');
+      setSelectedInvoiceForEdit(draftInvoice);
+      setActiveTab('single');
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to prepare invoice from usage.');
+    }
   };
 
   const handleSaveClient = async (client: Client) => {
@@ -365,6 +374,7 @@ function BillingDashboard() {
             companySettings={companySettings}
             onSaveInvoice={handleSaveInvoice}
             onUpdateInvoice={handleUpdateInvoice}
+            onSaveClient={handleSaveClient}
             initialInvoice={selectedInvoiceForEdit}
             existingInvoices={invoices}
             onNewInvoice={() => setSelectedInvoiceForEdit(null)}
@@ -440,8 +450,10 @@ function BillingDashboard() {
 
 export default function Home() {
   return (
-    <AuthGate>
-      <BillingDashboard />
-    </AuthGate>
+    <ErrorBoundary>
+      <AuthGate>
+        <BillingDashboard />
+      </AuthGate>
+    </ErrorBoundary>
   );
 }

@@ -38,15 +38,19 @@ function pagination(c: { req: { query: (key: string) => string | undefined } }) 
 }
 
 invoices.get('/', async (c) => {
-  const { limit, offset } = pagination(c);
-  const { data, error } = await supabaseAdmin
-    .from('invoices')
-    .select('*')
-    .order('created_at', { ascending: false })
-    .range(offset, offset + limit - 1);
+  try {
+    const { limit, offset } = pagination(c);
+    const { data, error } = await supabaseAdmin
+      .from('invoices')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .range(offset, offset + limit - 1);
 
-  if (error) return fail(c, error);
-  return c.json({ success: true, data: data ?? [], limit, offset });
+    if (error) return fail(c, error);
+    return c.json({ success: true, data: data ?? [], limit, offset });
+  } catch (err) {
+    return fail(c, err);
+  }
 });
 
 function collectRows(body: unknown): unknown[] | null {
@@ -73,43 +77,47 @@ invoices.post('/', async (c) => {
     );
   }
 
-  const isBatch = Array.isArray(body);
-  const sellerStateCode = await getSellerStateCode();
-  const now = new Date().toISOString();
-  const rows = [];
+  try {
+    const isBatch = Array.isArray(body);
+    const sellerStateCode = await getSellerStateCode();
+    const now = new Date().toISOString();
+    const rows = [];
 
-  for (let index = 0; index < inputRows.length; index += 1) {
-    const parsed = InvoiceSchema.safeParse(inputRows[index]);
-    if (!parsed.success) {
-      return c.json(
-        { success: false, error: `Invalid invoice at index ${index}`, issues: parsed.error.issues },
-        400
-      );
+    for (let index = 0; index < inputRows.length; index += 1) {
+      const parsed = InvoiceSchema.safeParse(inputRows[index]);
+      if (!parsed.success) {
+        return c.json(
+          { success: false, error: `Invalid invoice at index ${index}`, issues: parsed.error.issues },
+          400
+        );
+      }
+
+      const input = parsed.data as InvoiceInput;
+      if (!taxModeMatchesState(input.tax_mode, input.buyer_state_code, sellerStateCode)) {
+        return c.json(
+          {
+            success: false,
+            error: `Invoice ${index}: tax_mode ${input.tax_mode} does not match buyer state ${input.buyer_state_code} and seller state ${sellerStateCode}`,
+          },
+          400
+        );
+      }
+
+      // Client IDs, voucher numbers, timestamps and status are server-owned.
+      rows.push({
+        ...normalizeInvoice(input),
+        status: 'Sent',
+        created_at: now,
+      });
     }
 
-    const input = parsed.data as InvoiceInput;
-    if (!taxModeMatchesState(input.tax_mode, input.buyer_state_code, sellerStateCode)) {
-      return c.json(
-        {
-          success: false,
-          error: `Invoice ${index}: tax_mode ${input.tax_mode} does not match buyer state ${input.buyer_state_code} and seller state ${sellerStateCode}`,
-        },
-        400
-      );
-    }
+    const { data, error } = await supabaseAdmin.from('invoices').insert(rows).select();
 
-    // Client IDs, voucher numbers, timestamps and status are server-owned.
-    rows.push({
-      ...normalizeInvoice(input),
-      status: 'Sent',
-      created_at: now,
-    });
+    if (error) return fail(c, error);
+    return c.json({ success: true, data: isBatch ? data : data?.[0], count: rows.length });
+  } catch (err) {
+    return fail(c, err);
   }
-
-  const { data, error } = await supabaseAdmin.from('invoices').insert(rows).select();
-
-  if (error) return fail(c, error);
-  return c.json({ success: true, data: isBatch ? data : data?.[0], count: rows.length });
 });
 
 invoices.put('/:id', async (c) => {
@@ -132,52 +140,56 @@ invoices.put('/:id', async (c) => {
     return c.json({ success: false, error: 'Invalid invoice payload', issues: parsed.error.issues }, 400);
   }
 
-  const { data: existing, error: fetchError } = await supabaseAdmin
-    .from('invoices')
-    .select('*')
-    .eq('id', id)
-    .maybeSingle();
+  try {
+    const { data: existing, error: fetchError } = await supabaseAdmin
+      .from('invoices')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
 
-  if (fetchError) return fail(c, fetchError);
-  if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
+    if (fetchError) return fail(c, fetchError);
+    if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
 
-  const sellerStateCode = await getSellerStateCode();
-  const input = parsed.data as InvoiceInput;
+    const sellerStateCode = await getSellerStateCode();
+    const input = parsed.data as InvoiceInput;
 
-  if (!taxModeMatchesState(input.tax_mode, input.buyer_state_code, sellerStateCode)) {
-    return c.json(
-      {
-        success: false,
-        error: `tax_mode ${input.tax_mode} does not match buyer state ${input.buyer_state_code} and seller state ${sellerStateCode}`,
-      },
-      400
-    );
+    if (!taxModeMatchesState(input.tax_mode, input.buyer_state_code, sellerStateCode)) {
+      return c.json(
+        {
+          success: false,
+          error: `tax_mode ${input.tax_mode} does not match buyer state ${input.buyer_state_code} and seller state ${sellerStateCode}`,
+        },
+        400
+      );
+    }
+
+    const normalized = normalizeInvoice(input, existing.id);
+    const fyChanged =
+      getIndianFinancialYear(existing.invoice_date) !== getIndianFinancialYear(input.invoice_date);
+
+    const updateRow: Record<string, unknown> = {
+      ...normalized,
+      // Status is owned by the dedicated cancel/pay endpoints so a reason and
+      // proof are always recorded. Editing invoice content must not change it.
+      status: existing.status ?? 'Sent',
+      created_at: existing.created_at ?? new Date().toISOString(),
+    };
+
+    // A cross-financial-year edit gets a fresh voucher number from the DB trigger.
+    if (fyChanged) updateRow.voucher_no = null;
+
+    const { data, error } = await supabaseAdmin
+      .from('invoices')
+      .update(updateRow)
+      .eq('id', id)
+      .select()
+      .maybeSingle();
+
+    if (error) return fail(c, error);
+    return c.json({ success: true, data });
+  } catch (err) {
+    return fail(c, err);
   }
-
-  const normalized = normalizeInvoice(input, existing.id);
-  const fyChanged =
-    getIndianFinancialYear(existing.invoice_date) !== getIndianFinancialYear(input.invoice_date);
-
-  const updateRow: Record<string, unknown> = {
-    ...normalized,
-    // Status is owned by the dedicated cancel/pay endpoints so a reason and
-    // proof are always recorded. Editing invoice content must not change it.
-    status: existing.status ?? 'Sent',
-    created_at: existing.created_at ?? new Date().toISOString(),
-  };
-
-  // A cross-financial-year edit gets a fresh voucher number from the DB trigger.
-  if (fyChanged) updateRow.voucher_no = null;
-
-  const { data, error } = await supabaseAdmin
-    .from('invoices')
-    .update(updateRow)
-    .eq('id', id)
-    .select()
-    .maybeSingle();
-
-  if (error) return fail(c, error);
-  return c.json({ success: true, data });
 });
 
 invoices.post('/cancel', async (c) => {
@@ -196,34 +208,38 @@ invoices.post('/cancel', async (c) => {
     );
   }
 
-  const { ids, reason } = parsed.data;
-  const uniqueIds = Array.from(new Set(ids));
-  const { data: existing, error: fetchError } = await supabaseAdmin
-    .from('invoices')
-    .select('id, status')
-    .in('id', uniqueIds);
-
-  if (fetchError) return fail(c, fetchError);
-
-  const toCancel = (existing ?? [])
-    .filter((row) => row.status !== 'Cancelled')
-    .map((row) => row.id);
-
-  if (toCancel.length > 0) {
-    const { error } = await supabaseAdmin
+  try {
+    const { ids, reason } = parsed.data;
+    const uniqueIds = Array.from(new Set(ids));
+    const { data: existing, error: fetchError } = await supabaseAdmin
       .from('invoices')
-      .update({ status: 'Cancelled', cancellation_reason: reason })
-      .in('id', toCancel);
-    if (error) return fail(c, error);
-    await Promise.all(
-      toCancel.map((id) => logAudit('invoice_cancelled', 'invoice', id, reason))
-    );
-  }
+      .select('id, status')
+      .in('id', uniqueIds);
 
-  return c.json({
-    success: true,
-    data: { cancelled: toCancel, requested: uniqueIds.length },
-  });
+    if (fetchError) return fail(c, fetchError);
+
+    const toCancel = (existing ?? [])
+      .filter((row) => row.status !== 'Cancelled')
+      .map((row) => row.id);
+
+    if (toCancel.length > 0) {
+      const { error } = await supabaseAdmin
+        .from('invoices')
+        .update({ status: 'Cancelled', cancellation_reason: reason })
+        .in('id', toCancel);
+      if (error) return fail(c, error);
+      await Promise.all(
+        toCancel.map((id) => logAudit('invoice_cancelled', 'invoice', id, reason))
+      );
+    }
+
+    return c.json({
+      success: true,
+      data: { cancelled: toCancel, requested: uniqueIds.length },
+    });
+  } catch (err) {
+    return fail(c, err);
+  }
 });
 
 invoices.post('/:id/pay', async (c) => {
@@ -245,38 +261,42 @@ invoices.post('/:id/pay', async (c) => {
     );
   }
 
-  const { data: existing, error: fetchError } = await supabaseAdmin
-    .from('invoices')
-    .select('id, status')
-    .eq('id', id)
-    .maybeSingle();
+  try {
+    const { data: existing, error: fetchError } = await supabaseAdmin
+      .from('invoices')
+      .select('id, status')
+      .eq('id', id)
+      .maybeSingle();
 
-  if (fetchError) return fail(c, fetchError);
-  if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
-  if (existing.status === 'Cancelled') {
-    return c.json({ success: false, error: 'A cancelled invoice cannot be marked as paid' }, 409);
+    if (fetchError) return fail(c, fetchError);
+    if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
+    if (existing.status === 'Cancelled') {
+      return c.json({ success: false, error: 'A cancelled invoice cannot be marked as paid' }, 409);
+    }
+
+    const { data, error } = await supabaseAdmin
+      .from('invoices')
+      .update({
+        status: 'Paid',
+        payment_proof_url: parsed.data.payment_proof_url || null,
+        payment_notes: parsed.data.payment_notes || null,
+      })
+      .eq('id', id)
+      .neq('status', 'Cancelled') // Atomic guard: a concurrent cancel must win.
+      .select()
+      .maybeSingle();
+
+    if (error) return fail(c, error);
+    if (!data) {
+      return c.json({ success: false, error: 'A cancelled invoice cannot be marked as paid' }, 409);
+    }
+    await logAudit('invoice_paid', 'invoice', id, parsed.data.payment_notes || null, {
+      proof_attached: Boolean(parsed.data.payment_proof_url),
+    });
+    return c.json({ success: true, data });
+  } catch (err) {
+    return fail(c, err);
   }
-
-  const { data, error } = await supabaseAdmin
-    .from('invoices')
-    .update({
-      status: 'Paid',
-      payment_proof_url: parsed.data.payment_proof_url || null,
-      payment_notes: parsed.data.payment_notes || null,
-    })
-    .eq('id', id)
-    .neq('status', 'Cancelled') // Atomic guard: a concurrent cancel must win.
-    .select()
-    .maybeSingle();
-
-  if (error) return fail(c, error);
-  if (!data) {
-    return c.json({ success: false, error: 'A cancelled invoice cannot be marked as paid' }, 409);
-  }
-  await logAudit('invoice_paid', 'invoice', id, parsed.data.payment_notes || null, {
-    proof_attached: Boolean(parsed.data.payment_proof_url),
-  });
-  return c.json({ success: true, data });
 });
 
 invoices.post('/:id/delete', async (c) => {
@@ -298,35 +318,40 @@ invoices.post('/:id/delete', async (c) => {
     );
   }
 
-  const { data: existing, error: fetchError } = await supabaseAdmin
-    .from('invoices')
-    .select('id, voucher_no')
-    .eq('id', id)
-    .maybeSingle();
+  try {
+    const { data: existing, error: fetchError } = await supabaseAdmin
+      .from('invoices')
+      .select('id, voucher_no')
+      .eq('id', id)
+      .maybeSingle();
 
-  if (fetchError) return fail(c, fetchError);
-  if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
+    if (fetchError) return fail(c, fetchError);
+    if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
 
-  // Release any monthly usage linked to this invoice.
-  await supabaseAdmin
-    .from('monthly_credit_usage')
-    .update({
-      billed: false,
-      status: 'pending',
-      status_reason: null,
-      payment_proof_url: null,
-      invoice_id: null,
-      invoice_voucher_no: null,
-    })
-    .eq('invoice_id', id);
+    // Release any monthly usage linked to this invoice.
+    const { error: releaseError } = await supabaseAdmin
+      .from('monthly_credit_usage')
+      .update({
+        billed: false,
+        status: 'pending',
+        status_reason: null,
+        payment_proof_url: null,
+        invoice_id: null,
+        invoice_voucher_no: null,
+      })
+      .eq('invoice_id', id);
+    if (releaseError) return fail(c, releaseError);
 
-  const { error } = await supabaseAdmin.from('invoices').delete().eq('id', id);
-  if (error) return fail(c, error);
+    const { error } = await supabaseAdmin.from('invoices').delete().eq('id', id);
+    if (error) return fail(c, error);
 
-  await logAudit('invoice_deleted', 'invoice', id, parsed.data.reason, {
-    voucher_no: existing.voucher_no,
-  });
-  return c.json({ success: true, id });
+    await logAudit('invoice_deleted', 'invoice', id, parsed.data.reason, {
+      voucher_no: existing.voucher_no,
+    });
+    return c.json({ success: true, id });
+  } catch (err) {
+    return fail(c, err);
+  }
 });
 
 invoices.post('/:id/cancel', async (c) => {
@@ -349,26 +374,30 @@ invoices.post('/:id/cancel', async (c) => {
   }
   const reason = parsed.data.reason;
 
-  const { data: existing, error: fetchError } = await supabaseAdmin
-    .from('invoices')
-    .select('*')
-    .eq('id', id)
-    .maybeSingle();
+  try {
+    const { data: existing, error: fetchError } = await supabaseAdmin
+      .from('invoices')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
 
-  if (fetchError) return fail(c, fetchError);
-  if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
-  if (existing.status === 'Cancelled') return c.json({ success: true, data: existing });
+    if (fetchError) return fail(c, fetchError);
+    if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
+    if (existing.status === 'Cancelled') return c.json({ success: true, data: existing });
 
-  const { data, error } = await supabaseAdmin
-    .from('invoices')
-    .update({ status: 'Cancelled', cancellation_reason: reason })
-    .eq('id', id)
-    .select()
-    .maybeSingle();
+    const { data, error } = await supabaseAdmin
+      .from('invoices')
+      .update({ status: 'Cancelled', cancellation_reason: reason })
+      .eq('id', id)
+      .select()
+      .maybeSingle();
 
-  if (error) return fail(c, error);
-  await logAudit('invoice_cancelled', 'invoice', id, reason);
-  return c.json({ success: true, data });
+    if (error) return fail(c, error);
+    await logAudit('invoice_cancelled', 'invoice', id, reason);
+    return c.json({ success: true, data });
+  } catch (err) {
+    return fail(c, err);
+  }
 });
 
 // Deletion is intentionally only available through POST /:id/delete, which

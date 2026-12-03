@@ -9,14 +9,18 @@ import { isValidIfsc } from '../../../lib/taxUtils';
 export const settings = new Hono<AppEnv>();
 
 settings.get('/', async (c) => {
-  const { data, error } = await supabaseAdmin
-    .from('company_settings')
-    .select('*')
-    .limit(1)
-    .maybeSingle();
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('company_settings')
+      .select('*')
+      .limit(1)
+      .maybeSingle();
 
-  if (error) return fail(c, error);
-  return c.json({ success: true, data: data ?? null });
+    if (error) return fail(c, error);
+    return c.json({ success: true, data: data ?? null });
+  } catch (err) {
+    return fail(c, err);
+  }
 });
 
 settings.post('/', async (c) => {
@@ -51,12 +55,16 @@ settings.post('/', async (c) => {
     updated_at: new Date().toISOString(),
   };
 
-  const { data, error } = await supabaseAdmin
-    .from('company_settings')
-    .upsert(row, { onConflict: 'id' })
-    .select()
-    .maybeSingle();
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('company_settings')
+      .upsert(row, { onConflict: 'id' })
+      .select()
+      .maybeSingle();
 
-  if (error) return fail(c, error);
-  return c.json({ success: true, data });
+    if (error) return fail(c, error);
+    return c.json({ success: true, data });
+  } catch (err) {
+    return fail(c, err);
+  }
 });

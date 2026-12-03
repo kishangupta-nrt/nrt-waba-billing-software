@@ -177,31 +177,38 @@ export const ClientManager: React.FC<ClientManagerProps> = ({
   };
 
   const exportClientsCsv = () => {
-    const csvData = sanitizeCsvRecords(
-      clients.map(c => ({
-        'Client Name': c.name,
-        'State Name': c.state_name,
-        'State Code': c.state_code,
-        GSTIN: c.gstin || '',
-        Category: c.reference_category || '',
-        'Default Rate': c.default_rate ?? 0.365,
-        'Tax Mode':
-          c.default_tax_mode || determineTaxMode(c.state_code || '23', companyStateCode || '23'),
-        Address: c.address || '',
-        Email: c.email || '',
-        Phone: c.phone || '',
-      }))
-    );
-    const csv = Papa.unparse(csvData);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `clients_directory_${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    setActionError(null);
+    let url: string | null = null;
+    try {
+      const csvData = sanitizeCsvRecords(
+        clients.map(c => ({
+          'Client Name': c.name,
+          'State Name': c.state_name,
+          'State Code': c.state_code,
+          GSTIN: c.gstin || '',
+          Category: c.reference_category || '',
+          'Default Rate': c.default_rate ?? 0.365,
+          'Tax Mode':
+            c.default_tax_mode || determineTaxMode(c.state_code || '23', companyStateCode || '23'),
+          Address: c.address || '',
+          Email: c.email || '',
+          Phone: c.phone || '',
+        }))
+      );
+      const csv = Papa.unparse(csvData);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `clients_directory_${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to export clients CSV.');
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+    }
   };
 
   const filtered = useMemo(() => {
@@ -483,6 +490,9 @@ export const ClientManager: React.FC<ClientManagerProps> = ({
                   />
                   {!gstinCheck.valid && (
                     <p className="mt-1 text-[10px] font-medium text-red-600">{gstinCheck.error}</p>
+                  )}
+                  {gstinCheck.valid && gstinCheck.warning && (
+                    <p className="mt-1 text-[10px] font-medium text-amber-700">{gstinCheck.warning}</p>
                   )}
                 </div>
               </div>

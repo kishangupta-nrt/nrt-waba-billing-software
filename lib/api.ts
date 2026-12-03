@@ -61,14 +61,21 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const payload = (await response.json().catch(() => null)) as ApiEnvelope<T> | null;
 
   if (!response.ok || payload?.success === false) {
+    const fallbackError =
+      response.status === 401
+        ? 'Your session is missing or expired. Please sign in again.'
+        : `Request failed with status ${response.status}`;
     throw new ApiError(
-      payload?.error || `Request failed with status ${response.status}`,
+      payload?.error || fallbackError,
       response.status,
       payload?.issues
     );
   }
 
-  return (payload && payload.data !== undefined ? payload.data : payload) as T;
+  if (payload && payload.data !== undefined) {
+    return payload.data;
+  }
+  return payload as T;
 }
 
 async function requestAllPages<T>(
@@ -85,6 +92,9 @@ async function requestAllPages<T>(
     params.set('limit', String(pageSize));
     params.set('offset', String(offset));
     const page = await request<T[]>(`${path}?${params.toString()}`);
+    if (!Array.isArray(page)) {
+      throw new ApiError('Unexpected response format from server.', 0);
+    }
     page.forEach(item => results.push(item));
 
     if (page.length < pageSize) return results;

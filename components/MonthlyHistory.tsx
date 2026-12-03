@@ -153,6 +153,11 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
   // Modal States
   const [editModalRecord, setEditModalRecord] = useState<MonthlyCreditUsage | null>(null);
   const [viewInvoiceModal, setViewInvoiceModal] = useState<Invoice | null>(null);
+  const [proofPreviewModal, setProofPreviewModal] = useState<{
+    title: string;
+    url: string;
+    notes?: string;
+  } | null>(null);
 
   // Cancellation Modal State (Single & Bulk)
   const [cancelModalInvoice, setCancelModalInvoice] = useState<Invoice | null>(null);
@@ -254,14 +259,18 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
 
   const stats = useMemo(() => {
     const totalCredits = filteredUsage.reduce((acc, u) => acc + (Number(u.total_credits) || 0), 0);
+    const isSettled = (u: MonthlyCreditUsage) => u.billed || u.status === 'paid';
+    const isPending = (u: MonthlyCreditUsage) =>
+      !u.billed && (!u.status || u.status === 'pending');
+
     const totalBilledAmt = filteredUsage
-      .filter(u => u.billed)
+      .filter(isSettled)
       .reduce((acc, u) => acc + usageBreakdown(u).total, 0);
     const totalPendingAmt = filteredUsage
-      .filter(u => !u.billed)
+      .filter(isPending)
       .reduce((acc, u) => acc + usageBreakdown(u).total, 0);
-    const billedCount = filteredUsage.filter(u => u.billed).length;
-    const pendingCount = filteredUsage.filter(u => !u.billed).length;
+    const billedCount = filteredUsage.filter(isSettled).length;
+    const pendingCount = filteredUsage.filter(isPending).length;
 
     return { totalCredits, totalBilledAmt, totalPendingAmt, billedCount, pendingCount };
   }, [filteredUsage]);
@@ -391,28 +400,32 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
   };
 
   const handleFileUpload = (file: File, target: 'invoice' | 'usage') => {
-    if (!file) return;
-    // Base64 expands by ~33%; keep payload under the API body limit.
-    if (file.size > 4 * 1024 * 1024) {
-      setActionError('File is too large. Maximum size is 4 MB.');
-      return;
-    }
-    if (!file.type.startsWith('image/') && file.type !== 'application/pdf') {
-      setActionError('Please choose an image or PDF file.');
-      return;
-    }
-    setActionError(null);
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const result = e.target?.result as string;
-      if (target === 'invoice') {
-        setPaidProofUrl(result);
-      } else {
-        setUsageProofUrl(result);
+    try {
+      if (!file) return;
+      // Base64 expands by ~33%; keep payload under the API body limit.
+      if (file.size > 4 * 1024 * 1024) {
+        setActionError('File is too large. Maximum size is 4 MB.');
+        return;
       }
-    };
-    reader.onerror = () => setActionError('Unable to read the selected file. Please try again.');
-    reader.readAsDataURL(file);
+      if (!file.type.startsWith('image/') && file.type !== 'application/pdf') {
+        setActionError('Please choose an image or PDF file.');
+        return;
+      }
+      setActionError(null);
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const result = e.target?.result as string;
+        if (target === 'invoice') {
+          setPaidProofUrl(result);
+        } else {
+          setUsageProofUrl(result);
+        }
+      };
+      reader.onerror = () => setActionError('Unable to read the selected file. Please try again.');
+      reader.readAsDataURL(file);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to read the selected file.');
+    }
   };
 
   const toggleInvoiceSelection = (id: string) => {
@@ -812,6 +825,26 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                               Voucher: {rec.invoice_voucher_no}
                             </div>
                           )}
+                          {rec.status_reason && (
+                            <div className="text-[10px] text-slate-500 mt-0.5 max-w-[220px] break-words">
+                              Note: {rec.status_reason}
+                            </div>
+                          )}
+                          {rec.payment_proof_url && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setProofPreviewModal({
+                                  title: `Payment Proof — ${rec.client_name}`,
+                                  url: rec.payment_proof_url!,
+                                  notes: rec.status_reason,
+                                })
+                              }
+                              className="mt-0.5 text-[10px] font-semibold text-emerald-700 hover:underline"
+                            >
+                              View Payment Proof
+                            </button>
+                          )}
                         </td>
                         <td className="p-3 text-right font-mono font-bold text-slate-800 whitespace-nowrap">
                           {(Number(rec.total_credits) || 0).toLocaleString()} NOS
@@ -1120,6 +1153,31 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                           <span className={`mt-1 block w-fit text-[10px] font-bold px-1.5 py-0.5 rounded ${invoiceStatusClass(inv.status)}`}>
                             {inv.status || 'Sent'}
                           </span>
+                          {inv.cancellation_reason && inv.status === 'Cancelled' && (
+                            <span className="mt-0.5 block font-sans text-[10px] font-normal text-red-700 max-w-[180px] break-words">
+                              Reason: {inv.cancellation_reason}
+                            </span>
+                          )}
+                          {inv.status === 'Paid' && (inv.payment_notes || inv.payment_proof_url) && (
+                            <div className="mt-0.5 font-sans font-normal text-[10px] text-emerald-700 space-y-0.5">
+                              {inv.payment_notes && <span className="block">{inv.payment_notes}</span>}
+                              {inv.payment_proof_url && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProofPreviewModal({
+                                      title: `Payment Proof — ${inv.voucher_no}`,
+                                      url: inv.payment_proof_url!,
+                                      notes: inv.payment_notes,
+                                    })
+                                  }
+                                  className="font-semibold hover:underline"
+                                >
+                                  View Payment Proof
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="p-3 text-slate-600 whitespace-nowrap">
                           {inv.formatted_date || inv.invoice_date}
@@ -1928,7 +1986,13 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                   <span className="sm:hidden">PDF</span>
                 </button>
                 <button
-                  onClick={() => window.print()}
+                  onClick={() => {
+                    try {
+                      window.print();
+                    } catch (err) {
+                      setActionError(err instanceof Error ? err.message : 'Unable to print.');
+                    }
+                  }}
                   className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold py-1.5 px-2.5 rounded-lg transition-colors"
                 >
                   <Printer className="w-3.5 h-3.5" />
@@ -1944,6 +2008,40 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
               </div>
             </div>
 
+            {(viewInvoiceModal.cancellation_reason ||
+              viewInvoiceModal.payment_notes ||
+              viewInvoiceModal.payment_proof_url) && (
+              <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 text-xs flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  {viewInvoiceModal.status === 'Cancelled' && viewInvoiceModal.cancellation_reason && (
+                    <span className="text-red-700">
+                      <strong>Cancellation Reason:</strong> {viewInvoiceModal.cancellation_reason}
+                    </span>
+                  )}
+                  {viewInvoiceModal.status === 'Paid' && viewInvoiceModal.payment_notes && (
+                    <span className="text-emerald-800">
+                      <strong>Payment Notes:</strong> {viewInvoiceModal.payment_notes}
+                    </span>
+                  )}
+                </div>
+                {viewInvoiceModal.payment_proof_url && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setProofPreviewModal({
+                        title: `Payment Proof — ${viewInvoiceModal.voucher_no}`,
+                        url: viewInvoiceModal.payment_proof_url!,
+                        notes: viewInvoiceModal.payment_notes,
+                      })
+                    }
+                    className="text-emerald-700 font-semibold hover:underline"
+                  >
+                    View Payment Screenshot
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="p-2 sm:p-6 overflow-auto bg-slate-100 flex justify-center">
               <div className="bg-white p-1 sm:p-2 shadow-lg">
                 <InvoiceTemplate
@@ -1952,6 +2050,48 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                   companySettings={companySettings}
                 />
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {proofPreviewModal && (
+        <div className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-sm flex items-center justify-center p-3">
+          <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="p-3 border-b flex items-center justify-between bg-slate-900 text-white">
+              <h3 className="text-xs sm:text-sm font-bold truncate">{proofPreviewModal.title}</h3>
+              <button
+                type="button"
+                onClick={() => setProofPreviewModal(null)}
+                className="text-slate-400 hover:text-white p-1"
+                aria-label="Close payment proof preview"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 overflow-auto bg-slate-100 flex flex-col items-center gap-3">
+              {proofPreviewModal.notes && (
+                <p className="text-xs text-slate-700 bg-white border border-slate-200 rounded-lg px-3 py-2 w-full">
+                  <strong>Notes:</strong> {proofPreviewModal.notes}
+                </p>
+              )}
+              {proofPreviewModal.url.startsWith('data:application/pdf') ? (
+                <a
+                  href={proofPreviewModal.url}
+                  download="payment-proof.pdf"
+                  className="inline-flex items-center gap-2 bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold px-4 py-2 rounded-lg"
+                >
+                  <Download className="w-4 h-4" />
+                  Download Attached PDF Receipt
+                </a>
+              ) : (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={proofPreviewModal.url}
+                  alt={proofPreviewModal.title}
+                  className="max-h-[65vh] rounded border shadow bg-white"
+                />
+              )}
             </div>
           </div>
         </div>

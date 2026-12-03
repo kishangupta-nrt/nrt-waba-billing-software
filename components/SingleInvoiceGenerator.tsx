@@ -35,7 +35,7 @@ interface SingleInvoiceGeneratorProps {
   companySettings: CompanySettings;
   onSaveInvoice: (invoice: Invoice) => Promise<Invoice>;
   onUpdateInvoice: (invoice: Invoice) => Promise<Invoice>;
-  onClientAdded?: (client: Client) => void;
+  onSaveClient?: (client: Client) => Promise<void>;
   initialInvoice?: Invoice | null;
   existingInvoices?: Invoice[];
   onNewInvoice?: () => void;
@@ -46,6 +46,7 @@ export const SingleInvoiceGenerator: React.FC<SingleInvoiceGeneratorProps> = ({
   companySettings,
   onSaveInvoice,
   onUpdateInvoice,
+  onSaveClient,
   initialInvoice,
   existingInvoices = [],
   onNewInvoice,
@@ -132,6 +133,8 @@ export const SingleInvoiceGenerator: React.FC<SingleInvoiceGeneratorProps> = ({
   });
 
   const [isSaving, setIsSaving] = useState(false);
+  const [isSavingClient, setIsSavingClient] = useState(false);
+  const [clientSavedMsg, setClientSavedMsg] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -471,6 +474,39 @@ export const SingleInvoiceGenerator: React.FC<SingleInvoiceGeneratorProps> = ({
     }
   };
 
+  const handleSaveCustomClient = async () => {
+    if (!onSaveClient || !buyerName.trim()) return;
+    if (!buyerStateCode) {
+      setError('Select a valid buyer state before saving the client.');
+      return;
+    }
+    if (!gstinCheck.valid) {
+      setError(gstinCheck.error || 'Buyer GSTIN is invalid.');
+      return;
+    }
+    setError(null);
+    setIsSavingClient(true);
+    try {
+      await onSaveClient({
+        id: '',
+        name: buyerName.trim(),
+        address: buyerAddress.trim(),
+        state_name: buyerStateName,
+        state_code: buyerStateCode,
+        gstin: buyerGstin.trim().toUpperCase(),
+        reference_category: otherReferences.trim() || 'General',
+        default_rate: Number(items[0]?.rate ?? companySettings.default_rate ?? 0.365),
+        default_tax_mode: expectedTaxMode,
+      });
+      setClientSavedMsg(`"${buyerName.trim()}" added to Client Directory.`);
+      setTimeout(() => setClientSavedMsg(null), 4000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save client to directory.');
+    } finally {
+      setIsSavingClient(false);
+    }
+  };
+
   const handleDownloadPdf = async () => {
     setError(null);
     setIsExportingPdf(true);
@@ -555,9 +591,21 @@ export const SingleInvoiceGenerator: React.FC<SingleInvoiceGeneratorProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="sm:col-span-2">
-              <label htmlFor="buyer-name" className="block text-[11px] font-semibold text-slate-600 mb-0.5">
-                Buyer Name (Bill to) *
-              </label>
+              <div className="flex items-center justify-between mb-0.5">
+                <label htmlFor="buyer-name" className="block text-[11px] font-semibold text-slate-600">
+                  Buyer Name (Bill to) *
+                </label>
+                {onSaveClient && !selectedClientId && buyerName.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleSaveCustomClient}
+                    disabled={isSavingClient}
+                    className="text-[10px] font-semibold text-orange-600 hover:text-orange-700 disabled:opacity-50"
+                  >
+                    {isSavingClient ? 'Saving client…' : '+ Save to Client Directory'}
+                  </button>
+                )}
+              </div>
               <input
                 id="buyer-name"
                 type="text"
@@ -566,6 +614,9 @@ export const SingleInvoiceGenerator: React.FC<SingleInvoiceGeneratorProps> = ({
                 placeholder="Client or business name"
                 className="w-full text-xs rounded-lg border-slate-300 border p-2 font-bold focus:ring-2 focus:ring-orange-500 focus:outline-none"
               />
+              {clientSavedMsg && (
+                <p className="mt-1 text-[10px] font-medium text-emerald-700">{clientSavedMsg}</p>
+              )}
             </div>
 
             <div>
@@ -630,6 +681,9 @@ export const SingleInvoiceGenerator: React.FC<SingleInvoiceGeneratorProps> = ({
               />
               {!gstinCheck.valid && (
                 <p className="mt-1 text-[10px] font-medium text-red-600">{gstinCheck.error}</p>
+              )}
+              {gstinCheck.valid && gstinCheck.warning && (
+                <p className="mt-1 text-[10px] font-medium text-amber-700">{gstinCheck.warning}</p>
               )}
             </div>
 
@@ -949,7 +1003,13 @@ export const SingleInvoiceGenerator: React.FC<SingleInvoiceGeneratorProps> = ({
           </button>
 
           <button
-            onClick={() => window.print()}
+            onClick={() => {
+              try {
+                window.print();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Unable to open print dialog.');
+              }
+            }}
             className="flex items-center gap-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold py-2.5 px-3 rounded-lg shadow-sm transition-colors"
           >
             <Printer className="w-4 h-4 text-slate-600" />

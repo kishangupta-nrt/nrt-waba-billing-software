@@ -32,7 +32,15 @@ function getLocal<T>(key: string, fallback: T): T {
 
 function setLocal<T>(key: string, value: T): void {
   if (typeof window === 'undefined') return;
-  localStorage.setItem(key, JSON.stringify(value));
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (error) {
+    const message =
+      error instanceof DOMException && error.name === 'QuotaExceededError'
+        ? 'Local browser storage quota exceeded. Remove large attachments or connect the backend API.'
+        : 'Unable to save data to local browser storage.';
+    throw new ApiError(message, 0);
+  }
 }
 
 interface LocalAuditEntry {

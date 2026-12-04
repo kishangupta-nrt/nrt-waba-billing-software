@@ -1,8 +1,36 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Papa from 'papaparse';
 import JSZip from 'jszip';
+import dayjs from 'dayjs';
+import {
+  Alert,
+  Button,
+  Card,
+  Checkbox,
+  Col,
+  Collapse,
+  ConfigProvider,
+  DatePicker,
+  Divider,
+  Empty,
+  Flex,
+  Input,
+  InputNumber,
+  List,
+  Modal,
+  Row,
+  Select,
+  Space,
+  Statistic,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+  Upload,
+} from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { Client, CompanySettings, Invoice, BatchClientRow, BatchLineItem } from '@/lib/types';
 import { InvoiceTemplate } from './InvoiceTemplate';
 import {
@@ -23,20 +51,16 @@ import { generateBatchUniquePiNumbers } from '@/lib/piNumberUtils';
 import { downloadBlob } from '@/lib/csvUtils';
 import {
   FileSpreadsheet,
-  Upload,
   Download,
-  CheckSquare,
-  Square,
   Play,
   CheckCircle2,
   Eye,
-  X,
   Printer,
   FolderArchive,
-  AlertCircle,
   Plus,
   Trash2,
   RefreshCw,
+  Upload as UploadIcon,
 } from 'lucide-react';
 
 interface BulkInvoiceGeneratorProps {
@@ -199,7 +223,6 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
   onSaveInvoicesBatch,
   existingInvoices = [],
 }) => {
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const today = todayDateValue();
   const initialMonthValue = currentMonthValue();
   const initialMonthLabel = monthValueToLabel(initialMonthValue);
@@ -229,6 +252,7 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
   const [isZipping, setIsZipping] = useState(false);
   const [zipProgress, setZipProgress] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [expandedRowKeys, setExpandedRowKeys] = useState<React.Key[]>([]);
 
   useEffect(() => {
     if (clients.length === 0) return;
@@ -264,6 +288,7 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
 
   const handleSyncClientsFromDirectory = () => {
     setError(null);
+    setExpandedRowKeys([]);
     setRows(
       clients.map(client =>
         newRowFromClient(
@@ -320,6 +345,24 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
     });
   };
 
+  const handleStateChange = (index: number, stateName: string) => {
+    const newState = INDIAN_STATES.find(s => s.name === stateName);
+    const code = newState?.code || '23';
+    setRows(prev => {
+      const copy = [...prev];
+      copy[index] = {
+        ...copy[index],
+        stateName: newState?.name || 'Madhya Pradesh',
+        stateCode: code,
+        taxMode: taxModeFor(code, companySettings.state_code),
+        errorMsg: undefined,
+        voucherNo: undefined,
+        status: 'pending',
+      };
+      return copy;
+    });
+  };
+
   const updateRow = <K extends keyof BatchClientRow>(
     index: number,
     field: K,
@@ -372,6 +415,14 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
         voucherNo: undefined,
       };
       return copy;
+    });
+  };
+
+  const handleAddItem = (rowIndex: number) => {
+    addRowItem(rowIndex);
+    setExpandedRowKeys(prev => {
+      const key = String(rowIndex);
+      return prev.includes(key) ? prev : [...prev, key];
     });
   };
 
@@ -513,16 +564,12 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
     }
   };
 
-  const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const processCsvFile = (file: File) => {
     try {
-      const file = event.target.files?.[0];
-      if (!file) return;
-
       setError(null);
 
       if (file.size > 2 * 1024 * 1024) {
         setError('CSV file is too large. Keep it under 2 MB.');
-        if (fileInputRef.current) fileInputRef.current.value = '';
         return;
       }
 
@@ -646,6 +693,11 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
             });
 
             setRows(parsedRows);
+            setExpandedRowKeys(
+              parsedRows
+                .map((row, index) => ((row.items?.length || 0) > 1 ? String(index) : null))
+                .filter((key): key is string => key !== null)
+            );
             const invalidCount = parsedRows.filter(row => row.errorMsg).length;
             if (invalidCount > 0) {
               setError(`${invalidCount} row(s) have validation errors. Fix them before generating.`);
@@ -660,8 +712,6 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to read uploaded file.');
-    } finally {
-      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
@@ -904,758 +954,853 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
     }
   };
 
+  const rowIndex = (row: BatchClientRow) => rows.indexOf(row);
+
+  const rowCalc = (row: BatchClientRow) => {
+    const items = getRowItems(row, billingPeriodDesc).map((item, itemIndex) => ({
+      id: item.id || `row_${itemIndex}`,
+      sl_no: itemIndex + 1,
+      service_title: 'WhatsApp Business API',
+      service_description: item.description,
+      hsn_sac: companySettings.default_hsn || '998314',
+      due_on: formattedInvoiceDate,
+      quantity: Number(item.credits) || 0,
+      rate: Number(item.rate) || 0,
+      per: 'NOS',
+      amount: Number(((Number(item.credits) || 0) * (Number(item.rate) || 0)).toFixed(4)),
+    }));
+    return calculateInvoiceTotals(items, row.taxMode);
+  };
+
+  const selectedTotals = rows.reduce(
+    (totals, row) => {
+      if (!row.selected) return totals;
+      const calc = rowCalc(row);
+      totals.credits += calc.totalQuantity;
+      totals.tax += calc.cgstAmount + calc.sgstAmount + calc.igstAmount;
+      totals.total += calc.totalAmount;
+      return totals;
+    },
+    { credits: 0, tax: 0, total: 0 }
+  );
+
+  const errorCount = rows.filter(row => row.selected && rowValidationError(row)).length;
+
+  const selectedRowKeys = rows.reduce<React.Key[]>((keys, row, index) => {
+    if (row.selected) keys.push(String(index));
+    return keys;
+  }, []);
+
+  const stateOptions = INDIAN_STATES.map(state => ({
+    label: `${state.name} (${state.code})`,
+    value: state.name,
+  }));
+
+  const renderItemsEditor = (index: number) => {
+    const row = rows[index];
+    if (!row) return null;
+    const items = getRowItems(row, billingPeriodDesc);
+
+    return (
+      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+        <Flex align="center" justify="space-between" gap={8} wrap>
+          <Typography.Text strong>Line items ({items.length})</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {'Each line appears separately on this client invoice.'}
+          </Typography.Text>
+        </Flex>
+
+        <Row gutter={8} style={{ marginTop: 10, marginBottom: 4 }}>
+          <Col xs={24} md={10}>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>Description</Typography.Text>
+          </Col>
+          <Col xs={12} md={5}>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>Credits</Typography.Text>
+          </Col>
+          <Col xs={10} md={5}>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>Rate (₹)</Typography.Text>
+          </Col>
+        </Row>
+
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          {items.map((item, itemIndex) => (
+            <Row gutter={8} key={item.id || itemIndex} align="middle">
+              <Col xs={24} md={10}>
+                <Input
+                  value={item.description}
+                  onChange={(event) => updateRowItem(index, itemIndex, 'description', event.target.value)}
+                  placeholder="Service description"
+                  aria-label={`Line ${itemIndex + 1} description`}
+                />
+              </Col>
+              <Col xs={12} md={5}>
+                <InputNumber
+                  value={item.credits}
+                  min={0}
+                  controls={false}
+                  onChange={(value) => updateRowItem(index, itemIndex, 'credits', Number(value) || 0)}
+                  style={{ width: '100%' }}
+                  aria-label={`Line ${itemIndex + 1} credits`}
+                />
+              </Col>
+              <Col xs={10} md={5}>
+                <InputNumber
+                  value={item.rate}
+                  min={0}
+                  step={0.0001}
+                  precision={4}
+                  controls={false}
+                  onChange={(value) => updateRowItem(index, itemIndex, 'rate', Number(value) || 0)}
+                  style={{ width: '100%' }}
+                  aria-label={`Line ${itemIndex + 1} rate`}
+                />
+              </Col>
+              <Col xs={2} md={4} style={{ textAlign: 'right' }}>
+                <Tooltip
+                  title={items.length <= 1 ? 'At least one line item is required' : 'Remove line item'}
+                >
+                  <Button
+                    danger
+                    type="text"
+                    icon={<Trash2 size={14} />}
+                    disabled={items.length <= 1}
+                    onClick={() => removeRowItem(index, itemIndex)}
+                    aria-label={`Remove line ${itemIndex + 1}`}
+                  />
+                </Tooltip>
+              </Col>
+            </Row>
+          ))}
+        </Space>
+
+        <Button
+          type="dashed"
+          block
+          icon={<Plus size={14} />}
+          onClick={() => handleAddItem(index)}
+          style={{ marginTop: 10 }}
+        >
+          Add line item
+        </Button>
+      </div>
+    );
+  };
+
+  const renderTaxTotal = (row: BatchClientRow) => {
+    const calc = rowCalc(row);
+    return (
+      <Space direction="vertical" size={2} style={{ width: '100%' }}>
+        {row.taxMode === 'CGST_SGST' ? (
+          <>
+            <Flex justify="space-between">
+              <Typography.Text type="secondary">CGST</Typography.Text>
+              <Typography.Text>₹ {calc.cgstAmount.toFixed(2)}</Typography.Text>
+            </Flex>
+            <Flex justify="space-between">
+              <Typography.Text type="secondary">SGST</Typography.Text>
+              <Typography.Text>₹ {calc.sgstAmount.toFixed(2)}</Typography.Text>
+            </Flex>
+          </>
+        ) : (
+          <Flex justify="space-between">
+            <Typography.Text type="secondary">IGST</Typography.Text>
+            <Typography.Text>₹ {calc.igstAmount.toFixed(2)}</Typography.Text>
+          </Flex>
+        )}
+        <Divider style={{ margin: '6px 0' }} />
+        <Flex justify="space-between">
+          <Typography.Text strong>Total</Typography.Text>
+          <Typography.Text strong style={{ color: '#c2410c' }}>
+            ₹ {calc.totalAmount.toFixed(2)}
+          </Typography.Text>
+        </Flex>
+      </Space>
+    );
+  };
+
+  const columns: ColumnsType<BatchClientRow> = [
+    {
+      title: 'Client & reference',
+      key: 'client',
+      width: 300,
+      render: (_, row) => {
+        const index = rowIndex(row);
+        const rowError = row.errorMsg || rowValidationError(row);
+        const gstinWarning = validateGstin(row.gstin, row.stateCode).warning;
+        const items = getRowItems(row, billingPeriodDesc);
+
+        return (
+          <Space direction="vertical" size={6} style={{ width: '100%' }}>
+            <Input
+              value={row.clientName}
+              onChange={(event) => updateRow(index, 'clientName', event.target.value)}
+              aria-label={`Client name row ${index + 1}`}
+            />
+
+            <Space size={4} wrap>
+              <Tag>{row.category || 'General'}</Tag>
+              {row.gstin && (
+                <Typography.Text
+                  type="secondary"
+                  style={{ fontSize: 12 }}
+                  copyable={{ text: row.gstin }}
+                >
+                  GSTIN: {row.gstin}
+                </Typography.Text>
+              )}
+            </Space>
+
+            <Space size={4} wrap>
+              <Tag color={row.status === 'success' ? 'green' : rowError ? 'red' : 'default'}>
+                {row.status === 'success' ? 'Saved' : rowError ? 'Needs fix' : 'Ready'}
+              </Tag>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                PI: {row.voucherNo || previewPiNumbers.get(index) || '—'}
+              </Typography.Text>
+              <Button
+                type="link"
+                size="small"
+                icon={<Plus size={12} />}
+                onClick={() => handleAddItem(index)}
+                style={{ paddingInline: 4 }}
+              >
+                Add item
+              </Button>
+            </Space>
+
+            {row.warningMsg && (
+              <Typography.Text type="warning" style={{ fontSize: 12 }}>
+                {row.warningMsg}
+              </Typography.Text>
+            )}
+            {gstinWarning && (
+              <Typography.Text type="warning" style={{ fontSize: 12 }}>
+                {gstinWarning}
+              </Typography.Text>
+            )}
+            {rowError && (
+              <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                {rowError}
+              </Typography.Text>
+            )}
+            {items.length > 1 && (
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                {items.length} line items — use the expand arrow to edit.
+              </Typography.Text>
+            )}
+          </Space>
+        );
+      },
+    },
+    {
+      title: 'State & tax',
+      key: 'state',
+      width: 210,
+      render: (_, row) => {
+        const index = rowIndex(row);
+        return (
+          <Space direction="vertical" size={6} style={{ width: '100%' }}>
+            <Select
+              value={row.stateName}
+              showSearch
+              optionFilterProp="label"
+              options={stateOptions}
+              onChange={(value) => handleStateChange(index, value)}
+              style={{ width: '100%' }}
+              aria-label={`Buyer state row ${index + 1}`}
+            />
+            <Tag color={row.taxMode === 'CGST_SGST' ? 'blue' : 'purple'}>
+              {row.taxMode === 'CGST_SGST' ? 'CGST + SGST' : 'IGST'}
+            </Tag>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              Auto from state code {row.stateCode}
+            </Typography.Text>
+          </Space>
+        );
+      },
+    },
+    {
+      title: 'Credits used',
+      key: 'credits',
+      align: 'right',
+      width: 140,
+      render: (_, row) => {
+        const index = rowIndex(row);
+        const items = getRowItems(row, billingPeriodDesc);
+        const calc = rowCalc(row);
+
+        if (items.length > 1) {
+          return (
+            <Space direction="vertical" size={0} align="end">
+              <Typography.Text strong>{calc.totalQuantity.toLocaleString()}</Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                {items.length} items
+              </Typography.Text>
+            </Space>
+          );
+        }
+
+        return (
+          <InputNumber
+            value={items[0].credits}
+            min={0}
+            controls={false}
+            onChange={(value) => updateRow(index, 'credits', Number(value) || 0)}
+            style={{ width: '100%' }}
+            aria-label={`Credits row ${index + 1}`}
+          />
+        );
+      },
+    },
+    {
+      title: 'Rate (₹)',
+      key: 'rate',
+      align: 'right',
+      width: 130,
+      render: (_, row) => {
+        const index = rowIndex(row);
+        const items = getRowItems(row, billingPeriodDesc);
+
+        if (items.length > 1) {
+          return <Typography.Text type="secondary">Itemized</Typography.Text>;
+        }
+
+        return (
+          <InputNumber
+            value={items[0].rate}
+            min={0}
+            step={0.0001}
+            precision={4}
+            controls={false}
+            onChange={(value) => updateRow(index, 'rate', Number(value) || 0)}
+            style={{ width: '100%' }}
+            aria-label={`Rate row ${index + 1}`}
+          />
+        );
+      },
+    },
+    {
+      title: 'GST breakdown',
+      key: 'gst',
+      align: 'right',
+      width: 150,
+      render: (_, row) => {
+        const calc = rowCalc(row);
+        return row.taxMode === 'CGST_SGST' ? (
+          <Space direction="vertical" size={0} align="end">
+            <Typography.Text>CGST ₹ {calc.cgstAmount.toFixed(2)}</Typography.Text>
+            <Typography.Text>SGST ₹ {calc.sgstAmount.toFixed(2)}</Typography.Text>
+          </Space>
+        ) : (
+          <Typography.Text>IGST ₹ {calc.igstAmount.toFixed(2)}</Typography.Text>
+        );
+      },
+    },
+    {
+      title: 'Total (₹)',
+      key: 'total',
+      align: 'right',
+      width: 130,
+      render: (_, row) => {
+        const calc = rowCalc(row);
+        return (
+          <Typography.Text strong style={{ color: '#0f172a' }}>
+            ₹ {calc.totalAmount.toFixed(2)}
+          </Typography.Text>
+        );
+      },
+    },
+  ];
+
+  const renderMobileRow = (row: BatchClientRow, index: number) => {
+    const items = getRowItems(row, billingPeriodDesc);
+    const calc = rowCalc(row);
+    const rowError = row.errorMsg || rowValidationError(row);
+    const gstinWarning = validateGstin(row.gstin, row.stateCode).warning;
+
+    return (
+      <Card
+        key={index}
+        size="small"
+        style={{ marginBottom: 12, borderColor: row.selected ? '#fdba74' : undefined }}
+      >
+        <Flex align="flex-start" gap={8}>
+          <Checkbox
+            checked={row.selected}
+            onChange={() => toggleRowSelect(index)}
+            aria-label={`Select ${row.clientName}`}
+            style={{ marginTop: 6 }}
+          />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <Input
+              value={row.clientName}
+              onChange={(event) => updateRow(index, 'clientName', event.target.value)}
+              aria-label={`Client name row ${index + 1}`}
+            />
+            <Space size={4} wrap style={{ marginTop: 6 }}>
+              <Tag>{row.category || 'General'}</Tag>
+              {row.gstin && <Tag>GSTIN {row.gstin}</Tag>}
+              <Tag color={row.status === 'success' ? 'green' : rowError ? 'red' : 'default'}>
+                {row.status === 'success' ? 'Saved' : rowError ? 'Needs fix' : 'Ready'}
+              </Tag>
+            </Space>
+            <Typography.Text type="secondary" style={{ display: 'block', fontSize: 11, marginTop: 4 }}>
+              PI: {row.voucherNo || previewPiNumbers.get(index) || '—'}
+            </Typography.Text>
+          </div>
+        </Flex>
+
+        <Divider style={{ margin: '10px 0' }} />
+
+        <Row gutter={[8, 8]}>
+          <Col span={16}>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>State</Typography.Text>
+            <Select
+              value={row.stateName}
+              showSearch
+              optionFilterProp="label"
+              options={stateOptions}
+              onChange={(value) => handleStateChange(index, value)}
+              style={{ width: '100%' }}
+            />
+          </Col>
+          <Col span={8} style={{ display: 'flex', alignItems: 'flex-end' }}>
+            <Tag color={row.taxMode === 'CGST_SGST' ? 'blue' : 'purple'}>
+              {row.taxMode === 'CGST_SGST' ? 'CGST + SGST' : 'IGST'}
+            </Tag>
+          </Col>
+          <Col span={12}>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>Credits</Typography.Text>
+            {items.length === 1 ? (
+              <InputNumber
+                value={items[0].credits}
+                min={0}
+                controls={false}
+                onChange={(value) => updateRow(index, 'credits', Number(value) || 0)}
+                style={{ width: '100%' }}
+              />
+            ) : (
+              <Typography.Text strong>
+                {calc.totalQuantity.toLocaleString()} ({items.length} items)
+              </Typography.Text>
+            )}
+          </Col>
+          <Col span={12}>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>Rate (₹)</Typography.Text>
+            {items.length === 1 ? (
+              <InputNumber
+                value={items[0].rate}
+                min={0}
+                step={0.0001}
+                precision={4}
+                controls={false}
+                onChange={(value) => updateRow(index, 'rate', Number(value) || 0)}
+                style={{ width: '100%' }}
+              />
+            ) : (
+              <Typography.Text strong>Itemized</Typography.Text>
+            )}
+          </Col>
+        </Row>
+
+        <div style={{ marginTop: 10 }}>{renderTaxTotal(row)}</div>
+
+        {(row.warningMsg || gstinWarning || rowError) && (
+          <Space direction="vertical" size={2} style={{ marginTop: 8, width: '100%' }}>
+            {row.warningMsg && (
+              <Typography.Text type="warning" style={{ fontSize: 12 }}>{row.warningMsg}</Typography.Text>
+            )}
+            {gstinWarning && (
+              <Typography.Text type="warning" style={{ fontSize: 12 }}>{gstinWarning}</Typography.Text>
+            )}
+            {rowError && (
+              <Typography.Text type="danger" style={{ fontSize: 12 }}>{rowError}</Typography.Text>
+            )}
+          </Space>
+        )}
+
+        <Collapse
+          ghost
+          size="small"
+          style={{ marginTop: 6 }}
+          items={[
+            {
+              key: 'items',
+              label: (
+                <Space>
+                  <Typography.Text>Line items</Typography.Text>
+                  <Tag>{items.length}</Tag>
+                </Space>
+              ),
+              children: renderItemsEditor(index),
+            },
+          ]}
+        />
+      </Card>
+    );
+  };
+
   return (
-    <div className="space-y-4 sm:space-y-6">
-      {error && (
-        <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-          <div className="flex-1">{error}</div>
-          <button onClick={() => setError(null)} className="text-red-500 hover:text-red-700" aria-label="Dismiss">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+    <ConfigProvider
+      theme={{
+        token: { colorPrimary: '#ea580c', borderRadius: 8 },
+        components: {
+          Table: { headerBg: '#f8fafc', headerColor: '#0f172a' },
+        },
+      }}
+    >
+      <div className="space-y-4 sm:space-y-6">
+        {error && (
+          <Alert
+            type="error"
+            showIcon
+            closable
+            message="Please review this batch"
+            description={error}
+            onClose={() => setError(null)}
+          />
+        )}
 
-      <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-4 sm:p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b pb-4">
-          <div>
-            <h2 className="text-sm sm:text-base font-bold text-slate-800 flex items-center gap-2">
-              <FileSpreadsheet className="w-5 h-5 text-orange-600" />
-              Multi-Client Batch Billing
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Import a CSV or edit rows directly. Voucher numbers are finalized by the server at save time.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleSyncClientsFromDirectory}
-              className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-lg border border-slate-300 transition-colors"
-              title="Reload clients from Client Directory"
-            >
-              <RefreshCw className="w-3.5 h-3.5 text-slate-600" />
-              <span>Sync Clients</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleDownloadSampleCsv}
-              className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-lg border border-slate-300 transition-colors"
-            >
-              <Download className="w-4 h-4 text-slate-600" />
-              <span>Sample CSV</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-1.5 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 px-3.5 py-2 rounded-lg shadow-sm transition-colors"
-            >
-              <Upload className="w-4 h-4" />
-              <span>Upload CSV</span>
-            </button>
-            <input
-              type="file"
-              ref={fileInputRef}
-              onChange={handleFileUpload}
-              accept=".csv,text/csv"
-              className="hidden"
-            />
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3 bg-slate-50 p-3.5 rounded-lg border border-slate-200 text-xs">
-          <div>
-            <label htmlFor="bulk-month" className="block text-[11px] font-semibold text-slate-600 mb-1">
-              Billing Month
-            </label>
-            <input
-              id="bulk-month"
-              type="month"
-              value={billingMonth}
-              onChange={(e) => handleBillingMonthChange(e.target.value)}
-              className="w-full text-xs rounded border border-slate-300 p-1.5"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="bulk-description" className="block text-[11px] font-semibold text-slate-600 mb-1">
-              Common Description
-            </label>
-            <div className="flex gap-1.5">
-              <input
-                id="bulk-description"
-                type="text"
-                value={billingPeriodDesc}
-                onChange={(e) => setBillingPeriodDesc(e.target.value)}
-                className="flex-1 min-w-0 text-xs rounded border border-slate-300 p-1.5"
-              />
-              <button
-                onClick={applyGlobalDescription}
-                className="text-[11px] px-2 py-1 bg-slate-200 hover:bg-slate-300 rounded font-medium text-slate-700"
-              >
-                Apply
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="global-rate" className="block text-[11px] font-semibold text-slate-600 mb-1">
-              Global Rate (₹)
-            </label>
-            <div className="flex gap-1.5">
-              <input
-                id="global-rate"
-                type="number"
-                min="0"
-                step="0.0001"
-                value={globalRate}
-                onChange={(e) => setGlobalRate(e.target.value)}
-                className="w-full min-w-0 text-xs rounded border border-slate-300 p-1.5 font-mono font-bold"
-              />
-              <button
-                onClick={applyGlobalRate}
-                className="text-[11px] px-2 py-1 bg-slate-200 hover:bg-slate-300 rounded font-medium text-slate-700 whitespace-nowrap"
-              >
-                Apply
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="bulk-invoice-date" className="block text-[11px] font-semibold text-slate-600 mb-1">
-              Invoice Date
-            </label>
-            <input
-              id="bulk-invoice-date"
-              type="date"
-              value={invoiceDate}
-              onChange={(e) => handleInvoiceDateChange(e.target.value)}
-              className="w-full text-xs rounded border border-slate-300 p-1.5"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="bulk-due-date" className="block text-[11px] font-semibold text-slate-600 mb-1">
-              Due Date
-            </label>
-            <input
-              id="bulk-due-date"
-              type="date"
-              value={dueDate}
-              onChange={(e) => setDueDate(e.target.value)}
-              className="w-full text-xs rounded border border-slate-300 p-1.5"
-            />
-          </div>
-        </div>
-      </div>
-
-      <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-        <div className="p-3 sm:p-4 bg-slate-900 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              onClick={toggleSelectAll}
-              className="flex items-center gap-1.5 text-xs font-semibold hover:text-orange-300 transition-colors"
-            >
-              {isAllSelected ? (
-                <CheckSquare className="w-4 h-4 text-orange-400" />
-              ) : (
-                <Square className="w-4 h-4 text-slate-400" />
-              )}
-              <span>Select All ({rows.length})</span>
-            </button>
-            <span className="text-xs text-slate-400 font-medium">
-              {selectedCount} selected
-            </span>
-          </div>
-
-          <button
-            onClick={handleGenerateInvoices}
-            disabled={isGenerating || selectedCount === 0}
-            className="flex items-center justify-center gap-2 bg-gradient-to-r from-orange-500 to-amber-600 hover:from-orange-600 hover:to-amber-700 disabled:opacity-50 text-white text-xs font-bold py-2 px-4 rounded-lg shadow-md transition-all"
-          >
-            <Play className="w-4 h-4 fill-current" />
-            <span>
-              {isGenerating ? 'Generating…' : `Generate Invoices (${selectedCount})`}
-            </span>
-          </button>
-        </div>
-
-        <div className="hidden lg:block overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
-                <th className="p-2.5 w-10 text-center">Sel</th>
-                <th className="p-2.5 w-[22%]">Client Name & Reference</th>
-                <th className="p-2.5 w-[15%]">State & Tax Mode</th>
-                <th className="p-2.5 w-[12%] text-right">Credits Used</th>
-                <th className="p-2.5 w-[12%] text-right">Rate (₹)</th>
-                <th className="p-2.5 w-[14%] text-right">GST Breakdown</th>
-                <th className="p-2.5 w-[13%] text-right">Total (₹)</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {rows.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="text-center p-8 text-slate-400">
-                    No clients loaded. Add clients in the Client Directory or upload a CSV.
-                  </td>
-                </tr>
-              ) : (
-                rows.map((row, index) => {
-                  const rowItems = getRowItems(row, billingPeriodDesc);
-                  const itemsToCalc = rowItems.map((it, itIdx) => ({
-                    id: it.id || `row_${index}_${itIdx}`,
-                    sl_no: itIdx + 1,
-                    service_title: 'WhatsApp Business API',
-                    service_description: it.description,
-                    hsn_sac: companySettings.default_hsn || '998314',
-                    due_on: formattedInvoiceDate,
-                    quantity: it.credits,
-                    rate: it.rate,
-                    per: 'NOS',
-                    amount: Number((it.credits * it.rate).toFixed(4)),
-                  }));
-                  const calc = calculateInvoiceTotals(itemsToCalc, row.taxMode);
-                  const rowError = row.errorMsg || rowValidationError(row);
-                  const gstinWarning = validateGstin(row.gstin, row.stateCode).warning;
-
-                  return (
-                    <tr
-                      key={index}
-                      className={`transition-colors align-top ${
-                        row.selected ? 'bg-orange-50/20' : 'opacity-70'
-                      }`}
-                    >
-                      <td className="p-2.5 text-center">
-                        <input
-                          type="checkbox"
-                          checked={row.selected}
-                          onChange={() => toggleRowSelect(index)}
-                          aria-label={`Select ${row.clientName}`}
-                          className="rounded border-slate-300 text-orange-600 focus:ring-orange-500 w-4 h-4 cursor-pointer"
-                        />
-                      </td>
-
-                      <td className="p-2.5">
-                        <input
-                          type="text"
-                          value={row.clientName}
-                          onChange={(e) => updateRow(index, 'clientName', e.target.value)}
-                          aria-label={`Client name row ${index + 1}`}
-                          className="w-full font-bold text-slate-800 bg-transparent border-b border-transparent hover:border-slate-300 focus:border-orange-500 focus:bg-white p-1 rounded text-xs focus:outline-none"
-                        />
-                        <div className="text-[10px] text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
-                          <span className="bg-slate-100 text-slate-600 px-1.5 py-0.2 rounded border border-slate-200">
-                            {row.category}
-                          </span>
-                          {row.gstin && (
-                            <span className="font-mono text-slate-600 break-all">GST: {row.gstin}</span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => addRowItem(index)}
-                            className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-orange-600 hover:text-orange-800 bg-orange-50 hover:bg-orange-100 px-1.5 py-0.5 rounded border border-orange-200"
-                            title="Add another line item for this client"
-                          >
-                            <Plus className="w-2.5 h-2.5" />
-                            Add Item
-                          </button>
-                        </div>
-
-                        {rowItems.length > 1 && (
-                          <div className="mt-2 space-y-1.5 bg-slate-50 border border-slate-200 rounded p-2 text-[10.5px]">
-                            <span className="font-semibold text-slate-700 block">
-                              Itemized lines ({rowItems.length})
-                            </span>
-                            {rowItems.map((it, itIdx) => (
-                              <div key={it.id || itIdx} className="grid grid-cols-12 gap-1 items-center">
-                                <input
-                                  type="text"
-                                  value={it.description}
-                                  onChange={(e) => updateRowItem(index, itIdx, 'description', e.target.value)}
-                                  placeholder="Description"
-                                  aria-label={`Item ${itIdx + 1} description`}
-                                  className="col-span-6 rounded border border-slate-300 px-1.5 py-0.5 text-[10px] bg-white"
-                                />
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="any"
-                                  value={it.credits}
-                                  onChange={(e) => updateRowItem(index, itIdx, 'credits', e.target.value)}
-                                  aria-label={`Item ${itIdx + 1} credits`}
-                                  className="col-span-3 rounded border border-slate-300 px-1 py-0.5 text-[10px] font-mono text-right bg-white"
-                                />
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="0.0001"
-                                  value={it.rate}
-                                  onChange={(e) => updateRowItem(index, itIdx, 'rate', e.target.value)}
-                                  aria-label={`Item ${itIdx + 1} rate`}
-                                  className="col-span-2 rounded border border-slate-300 px-1 py-0.5 text-[10px] font-mono text-right bg-white"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => removeRowItem(index, itIdx)}
-                                  aria-label={`Remove item ${itIdx + 1}`}
-                                  className="col-span-1 text-red-500 hover:text-red-700 flex justify-center"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-
-                        <div className="mt-1">
-                          <span className="text-[9.5px] font-mono font-bold text-orange-700 bg-orange-100/70 border border-orange-200/90 px-1.5 py-0.5 rounded inline-flex items-center gap-1">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                            PI preview: {row.voucherNo || previewPiNumbers.get(index) || '—'}
-                          </span>
-                        </div>
-                        {row.warningMsg && (
-                          <p className="mt-1 text-[10px] font-medium text-amber-700">
-                            {row.warningMsg}
-                          </p>
-                        )}
-                        {gstinWarning && (
-                          <p className="mt-1 text-[10px] font-medium text-amber-700">{gstinWarning}</p>
-                        )}
-                        {rowError && (
-                          <p className="mt-1 text-[10px] font-medium text-red-600">{rowError}</p>
-                        )}
-                      </td>
-
-                      <td className="p-2.5">
-                        <select
-                          value={row.stateName}
-                          onChange={(e) => {
-                            const newState = INDIAN_STATES.find(s => s.name === e.target.value);
-                            const code = newState?.code || '23';
-                            setRows(prev => {
-                              const copy = [...prev];
-                              copy[index] = {
-                                ...copy[index],
-                                stateName: newState?.name || 'Madhya Pradesh',
-                                stateCode: code,
-                                taxMode: taxModeFor(code, companySettings.state_code),
-                                errorMsg: undefined,
-                                voucherNo: undefined,
-                                status: 'pending',
-                              };
-                              return copy;
-                            });
-                          }}
-                          aria-label={`Buyer state row ${index + 1}`}
-                          className="text-[11px] rounded border border-slate-300 p-1 bg-white focus:outline-none w-full"
-                        >
-                          {INDIAN_STATES.map(state => (
-                            <option key={state.code} value={state.name}>
-                              {state.name} ({state.code})
-                            </option>
-                          ))}
-                        </select>
-                        <div className="mt-1 text-[10px] font-bold">
-                          <span
-                            className={
-                              row.taxMode === 'CGST_SGST' ? 'text-blue-700' : 'text-purple-700'
-                            }
-                          >
-                            {row.taxMode === 'CGST_SGST' ? 'CGST+SGST' : 'IGST'}
-                          </span>
-                          <span className="text-slate-400"> · auto from state code {row.stateCode}</span>
-                        </div>
-                      </td>
-
-                      <td className="p-2.5 text-right">
-                        {rowItems.length > 1 ? (
-                          <div className="text-xs font-mono font-bold text-slate-800 py-1">
-                            {calc.totalQuantity.toLocaleString()}
-                            <span className="block text-[9.5px] font-sans font-normal text-slate-500">
-                              {rowItems.length} items
-                            </span>
-                          </div>
-                        ) : (
-                          <input
-                            type="number"
-                            min="0"
-                            step="any"
-                            value={rowItems[0].credits}
-                            onChange={(e) => updateRow(index, 'credits', Number(e.target.value) || 0)}
-                            aria-label={`Credits row ${index + 1}`}
-                            className="w-24 max-w-full text-right font-mono font-bold text-slate-800 border border-slate-300 rounded p-1 text-xs focus:ring-1 focus:ring-orange-500 focus:outline-none"
-                          />
-                        )}
-                      </td>
-
-                      <td className="p-2.5 text-right">
-                        {rowItems.length > 1 ? (
-                          <span className="text-[10.5px] font-mono font-semibold text-orange-700">
-                            Itemized
-                          </span>
-                        ) : (
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.0001"
-                            value={rowItems[0].rate}
-                            onChange={(e) => updateRow(index, 'rate', Number(e.target.value) || 0)}
-                            aria-label={`Rate row ${index + 1}`}
-                            className="w-20 max-w-full text-right font-mono font-bold text-orange-700 border border-slate-300 rounded p-1 text-xs focus:ring-1 focus:ring-orange-500 focus:outline-none"
-                          />
-                        )}
-                      </td>
-
-                      <td className="p-2.5 text-right font-mono text-[11px]">
-                        {row.taxMode === 'CGST_SGST' ? (
-                          <div className="text-slate-600">
-                            <div>CGST: ₹{calc.cgstAmount.toFixed(2)}</div>
-                            <div>SGST: ₹{calc.sgstAmount.toFixed(2)}</div>
-                          </div>
-                        ) : (
-                          <div className="text-purple-700 font-semibold">
-                            IGST: ₹{calc.igstAmount.toFixed(2)}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="p-2.5 text-right font-mono font-bold text-slate-900 text-xs">
-                        ₹ {calc.totalAmount.toFixed(2)}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="lg:hidden divide-y divide-slate-200">
-          {rows.length === 0 ? (
-            <p className="p-6 text-center text-xs text-slate-400">
-              No clients loaded. Add clients in the Client Directory or upload a CSV.
-            </p>
-          ) : (
-            rows.map((row, index) => {
-              const rowItems = getRowItems(row, billingPeriodDesc);
-              const itemsToCalc = rowItems.map((it, itIdx) => ({
-                id: it.id || `row_mobile_${index}_${itIdx}`,
-                sl_no: itIdx + 1,
-                service_title: 'WhatsApp Business API',
-                service_description: it.description,
-                hsn_sac: companySettings.default_hsn || '998314',
-                due_on: formattedInvoiceDate,
-                quantity: it.credits,
-                rate: it.rate,
-                per: 'NOS',
-                amount: Number((it.credits * it.rate).toFixed(4)),
-              }));
-              const calc = calculateInvoiceTotals(itemsToCalc, row.taxMode);
-              const rowError = row.errorMsg || rowValidationError(row);
-
-              return (
-                <div key={index} className={`p-4 space-y-3 ${row.selected ? 'bg-orange-50/20' : 'opacity-75'}`}>
-                  <div className="flex items-start gap-2">
-                    <input
-                      type="checkbox"
-                      checked={row.selected}
-                      onChange={() => toggleRowSelect(index)}
-                      aria-label={`Select ${row.clientName}`}
-                      className="mt-1 rounded border-slate-300 text-orange-600 focus:ring-orange-500 w-4 h-4"
-                    />
-                    <div className="flex-1 min-w-0">
-                      <input
-                        type="text"
-                        value={row.clientName}
-                        onChange={(e) => updateRow(index, 'clientName', e.target.value)}
-                        aria-label={`Client name row ${index + 1}`}
-                        className="w-full font-bold text-slate-900 text-sm bg-transparent border-b border-slate-300 p-1 focus:border-orange-500 focus:outline-none"
-                      />
-                      <div className="mt-1 text-[10px] font-mono text-orange-700 break-all">
-                        PI preview: {row.voucherNo || previewPiNumbers.get(index) || '—'}
-                      </div>
-                      {row.gstin && (
-                        <div className="text-[10px] font-mono text-slate-500 break-all">
-                          GST: {row.gstin}
-                        </div>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => addRowItem(index)}
-                        className="mt-1 inline-flex items-center gap-0.5 text-[10px] font-semibold text-orange-600 bg-orange-50 px-1.5 py-0.5 rounded border border-orange-200"
-                      >
-                        <Plus className="w-2.5 h-2.5" />
-                        Add Item
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                        State
-                      </label>
-                      <select
-                        value={row.stateName}
-                        onChange={(e) => {
-                          const newState = INDIAN_STATES.find(s => s.name === e.target.value);
-                          const code = newState?.code || '23';
-                          setRows(prev => {
-                            const copy = [...prev];
-                            copy[index] = {
-                              ...copy[index],
-                              stateName: newState?.name || 'Madhya Pradesh',
-                              stateCode: code,
-                              taxMode: taxModeFor(code, companySettings.state_code),
-                              errorMsg: undefined,
-                              voucherNo: undefined,
-                              status: 'pending',
-                            };
-                            return copy;
-                          });
-                        }}
-                        className="w-full text-[11px] rounded border border-slate-300 p-1.5 bg-white"
-                      >
-                        {INDIAN_STATES.map(state => (
-                          <option key={state.code} value={state.name}>
-                            {state.name} ({state.code})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="flex items-end">
-                      <span
-                        className={`text-[10px] font-bold px-2 py-1 rounded-full ${
-                          row.taxMode === 'CGST_SGST'
-                            ? 'bg-blue-100 text-blue-800'
-                            : 'bg-purple-100 text-purple-800'
-                        }`}
-                      >
-                        {row.taxMode === 'CGST_SGST' ? 'CGST+SGST' : 'IGST'}
-                      </span>
-                    </div>
-
-                    {rowItems.length === 1 ? (
-                      <>
-                        <div>
-                          <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                            Credits
-                          </label>
-                          <input
-                            type="number"
-                            min="0"
-                            step="any"
-                            value={rowItems[0].credits}
-                            onChange={(e) => updateRow(index, 'credits', Number(e.target.value) || 0)}
-                            className="w-full text-xs font-mono font-bold rounded border border-slate-300 p-1.5"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[10px] font-semibold text-slate-600 mb-1">
-                            Rate (₹)
-                          </label>
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.0001"
-                            value={rowItems[0].rate}
-                            onChange={(e) => updateRow(index, 'rate', Number(e.target.value) || 0)}
-                            className="w-full text-xs font-mono font-bold text-orange-700 rounded border border-slate-300 p-1.5"
-                          />
-                        </div>
-                      </>
-                    ) : (
-                      <div className="col-span-2 space-y-1.5 bg-white border border-slate-200 rounded p-2">
-                        <span className="text-[10px] font-semibold text-slate-700 block">
-                          Itemized lines ({rowItems.length})
-                        </span>
-                        {rowItems.map((it, itIdx) => (
-                          <div key={it.id || itIdx} className="grid grid-cols-12 gap-1 items-center">
-                            <input
-                              type="text"
-                              value={it.description}
-                              onChange={(e) => updateRowItem(index, itIdx, 'description', e.target.value)}
-                              className="col-span-5 rounded border border-slate-300 px-1.5 py-1 text-[10px]"
-                            />
-                            <input
-                              type="number"
-                              min="0"
-                              step="any"
-                              value={it.credits}
-                              onChange={(e) => updateRowItem(index, itIdx, 'credits', e.target.value)}
-                              className="col-span-3 rounded border border-slate-300 px-1 py-1 text-[10px] font-mono text-right"
-                            />
-                            <input
-                              type="number"
-                              min="0"
-                              step="0.0001"
-                              value={it.rate}
-                              onChange={(e) => updateRowItem(index, itIdx, 'rate', e.target.value)}
-                              className="col-span-3 rounded border border-slate-300 px-1 py-1 text-[10px] font-mono text-right"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => removeRowItem(index, itIdx)}
-                              aria-label={`Remove item ${itIdx + 1}`}
-                              className="col-span-1 text-red-500 flex justify-center"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="rounded-lg bg-white border border-slate-200 p-2 text-[11px] font-mono space-y-1">
-                    {row.taxMode === 'CGST_SGST' ? (
-                      <>
-                        <div className="flex justify-between text-blue-700">
-                          <span>CGST</span>
-                          <span>₹ {calc.cgstAmount.toFixed(2)}</span>
-                        </div>
-                        <div className="flex justify-between text-blue-700">
-                          <span>SGST</span>
-                          <span>₹ {calc.sgstAmount.toFixed(2)}</span>
-                        </div>
-                      </>
-                    ) : (
-                      <div className="flex justify-between text-purple-700">
-                        <span>IGST</span>
-                        <span>₹ {calc.igstAmount.toFixed(2)}</span>
-                      </div>
-                    )}
-                    <div className="flex justify-between border-t pt-1 font-bold text-slate-900">
-                      <span>Total</span>
-                      <span>₹ {calc.totalAmount.toFixed(2)}</span>
-                    </div>
-                  </div>
-
-                  {row.warningMsg && (
-                    <p className="text-[10px] font-medium text-amber-700">{row.warningMsg}</p>
-                  )}
-                  {rowError && <p className="text-[10px] font-medium text-red-600">{rowError}</p>}
-                </div>
-              );
-            })
-          )}
-        </div>
-      </div>
-
-      {generatedInvoices.length > 0 && (
-        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 sm:p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0" />
+        <Card>
+          <Flex align="flex-start" justify="space-between" gap={16} wrap>
+            <Space align="start" size={12}>
+              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-orange-100 text-orange-600">
+                <FileSpreadsheet size={22} />
+              </div>
               <div>
-                <h3 className="text-sm font-bold text-emerald-950">
-                  Generated {generatedInvoices.length} invoice{generatedInvoices.length === 1 ? '' : 's'}
-                </h3>
-                <p className="text-xs text-emerald-800">
-                  Saved with server-assigned voucher numbers. Download individual PDFs or a ZIP.
-                </p>
+                <Typography.Title level={4} style={{ margin: 0 }}>
+                  Multi-Client Batch Billing
+                </Typography.Title>
+                <Typography.Text type="secondary">
+                  {'Import a CSV or edit the rows below, choose the clients to bill, then generate and download their invoices.'}
+                </Typography.Text>
               </div>
-            </div>
+            </Space>
 
-            <button
-              onClick={handleDownloadAllZip}
-              disabled={isZipping}
-              className="flex items-center justify-center gap-1.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold py-2 px-3.5 rounded-lg shadow-sm transition-colors"
-            >
-              <FolderArchive className="w-4 h-4" />
-              <span>{isZipping ? 'Creating ZIP…' : 'Download All as ZIP'}</span>
-            </button>
-          </div>
-
-          {zipProgress && (
-            <div className="text-xs font-medium text-emerald-800 bg-emerald-100/60 p-2 rounded-md">
-              {zipProgress}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
-            {generatedInvoices.map(invoice => (
-              <div
-                key={invoice.id}
-                className="bg-white rounded-lg border border-emerald-300 p-3 shadow-sm hover:shadow-md transition-shadow flex flex-col justify-between"
+            <Space wrap>
+              <Tooltip title="Replace the current rows with clients from the Client Directory">
+                <Button icon={<RefreshCw size={14} />} onClick={handleSyncClientsFromDirectory}>
+                  Sync clients
+                </Button>
+              </Tooltip>
+              <Button icon={<Download size={14} />} onClick={handleDownloadSampleCsv}>
+                Sample CSV
+              </Button>
+              <Upload
+                accept=".csv,text/csv"
+                showUploadList={false}
+                beforeUpload={(file) => {
+                  processCsvFile(file);
+                  return false;
+                }}
               >
+                <Button type="primary" icon={<UploadIcon size={14} />}>
+                  Upload CSV
+                </Button>
+              </Upload>
+            </Space>
+          </Flex>
+
+          <Alert
+            style={{ marginTop: 16 }}
+            type="info"
+            showIcon
+            message="How it works"
+            description="1. Upload a CSV or edit the rows. 2. Tick the clients you want to bill. 3. Generate invoices, then preview or download PDFs. Voucher numbers are assigned by the server when the batch is saved."
+          />
+
+          <Divider />
+
+          <Row gutter={[12, 12]}>
+            <Col xs={24} sm={12} xl={5}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>Billing month</Typography.Text>
+              <DatePicker
+                picker="month"
+                value={billingMonth ? dayjs(`${billingMonth}-01`) : null}
+                onChange={(value) => handleBillingMonthChange(value ? value.format('YYYY-MM') : '')}
+                format="MMMM YYYY"
+                allowClear={false}
+                style={{ width: '100%' }}
+              />
+            </Col>
+
+            <Col xs={24} sm={12} xl={7}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>Common description</Typography.Text>
+              <Space.Compact style={{ width: '100%' }}>
+                <Input
+                  value={billingPeriodDesc}
+                  onChange={(event) => setBillingPeriodDesc(event.target.value)}
+                  placeholder="e.g. WhatsApp API usage for November 2026"
+                />
+                <Button onClick={applyGlobalDescription}>Apply</Button>
+              </Space.Compact>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                Applies to selected clients.
+              </Typography.Text>
+            </Col>
+
+            <Col xs={24} sm={12} xl={4}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>Global rate (₹)</Typography.Text>
+              <Space.Compact style={{ width: '100%' }}>
+                <InputNumber
+                  value={globalRate === '' ? null : Number(globalRate)}
+                  min={0}
+                  step={0.0001}
+                  onChange={(value) => setGlobalRate(value === null ? '' : String(value))}
+                  style={{ width: '100%' }}
+                />
+                <Button onClick={applyGlobalRate}>Apply</Button>
+              </Space.Compact>
+            </Col>
+
+            <Col xs={12} sm={6} xl={4}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>Invoice date</Typography.Text>
+              <DatePicker
+                value={invoiceDate ? dayjs(invoiceDate) : null}
+                onChange={(value) => handleInvoiceDateChange(value ? value.format('YYYY-MM-DD') : '')}
+                allowClear={false}
+                style={{ width: '100%' }}
+              />
+            </Col>
+
+            <Col xs={12} sm={6} xl={4}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>Due date</Typography.Text>
+              <DatePicker
+                value={dueDate ? dayjs(dueDate) : null}
+                onChange={(value) => setDueDate(value ? value.format('YYYY-MM-DD') : '')}
+                allowClear={false}
+                style={{ width: '100%' }}
+              />
+            </Col>
+          </Row>
+        </Card>
+
+        <Row gutter={[12, 12]}>
+          <Col xs={12} lg={6}>
+            <Card size="small">
+              <Statistic title="Selected clients" value={selectedCount} suffix={`/ ${rows.length}`} />
+            </Card>
+          </Col>
+          <Col xs={12} lg={6}>
+            <Card size="small">
+              <Statistic title="Total credits" value={selectedTotals.credits} />
+            </Card>
+          </Col>
+          <Col xs={12} lg={6}>
+            <Card size="small">
+              <Statistic title="Estimated GST" value={selectedTotals.tax} precision={2} prefix="₹" />
+            </Card>
+          </Col>
+          <Col xs={12} lg={6}>
+            <Card size="small">
+              <Statistic
+                title="Estimated total"
+                value={selectedTotals.total}
+                precision={2}
+                prefix="₹"
+                valueStyle={{ color: '#c2410c', fontWeight: 700 }}
+              />
+            </Card>
+          </Col>
+        </Row>
+
+        <Card
+          title={
+            <Space wrap>
+              <Typography.Text strong>Clients to bill</Typography.Text>
+              <Tag>{rows.length} total</Tag>
+              {selectedCount > 0 && <Tag color="orange">{selectedCount} selected</Tag>}
+              {errorCount > 0 && <Tag color="red">{errorCount} need fixes</Tag>}
+            </Space>
+          }
+          extra={
+            <Space wrap>
+              <Button onClick={toggleSelectAll}>
+                {isAllSelected ? 'Clear selection' : 'Select all'}
+              </Button>
+              <Button
+                type="primary"
+                size="large"
+                icon={<Play size={16} />}
+                loading={isGenerating}
+                disabled={selectedCount === 0}
+                onClick={handleGenerateInvoices}
+              >
+                Generate {selectedCount} invoice{selectedCount === 1 ? '' : 's'}
+              </Button>
+            </Space>
+          }
+          styles={{ body: { padding: 0 } }}
+        >
+          {rows.length === 0 ? (
+            <Empty
+              style={{ padding: 40 }}
+              description="No clients loaded. Add clients in the Client Directory or upload a CSV."
+            />
+          ) : (
+            <>
+              <div className="hidden lg:block">
+                <Table<BatchClientRow>
+                  rowKey={(row) => String(rowIndex(row))}
+                  columns={columns}
+                  dataSource={rows}
+                  rowSelection={{
+                    selectedRowKeys,
+                    preserveSelectedRowKeys: true,
+                    onChange: (keys) => {
+                      const selected = new Set(keys.map(String));
+                      setRows(prev =>
+                        prev.map((row, index) => ({
+                          ...row,
+                          selected: selected.has(String(index)),
+                        }))
+                      );
+                    },
+                  }}
+                  expandable={{
+                    expandedRowKeys,
+                    onExpandedRowsChange: (keys) => setExpandedRowKeys([...keys]),
+                    expandedRowRender: (row) => renderItemsEditor(rowIndex(row)),
+                    rowExpandable: () => true,
+                  }}
+                  pagination={
+                    rows.length > 20
+                      ? {
+                          pageSize: 20,
+                          showSizeChanger: false,
+                          showTotal: (total) => `${total} clients`,
+                        }
+                      : false
+                  }
+                  scroll={{ x: 1100 }}
+                  size="middle"
+                />
+              </div>
+
+              <div className="lg:hidden" style={{ padding: 12 }}>
+                {rows.map((row, index) => renderMobileRow(row, index))}
+              </div>
+            </>
+          )}
+        </Card>
+
+        {generatedInvoices.length > 0 && (
+          <Card
+            title={
+              <Space align="start">
+                <CheckCircle2 size={20} color="#059669" />
                 <div>
-                  <div className="flex items-start justify-between gap-2 text-xs font-mono font-bold text-orange-700">
-                    <span className="break-all">{invoice.voucher_no}</span>
-                    <span className="text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded shrink-0">
-                      {invoice.tax_mode === 'CGST_SGST' ? 'CGST+SGST' : 'IGST'}
-                    </span>
-                  </div>
-                  <div className="font-bold text-slate-800 text-xs mt-1 break-words">
-                    {invoice.buyer_name}
-                  </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    Credits: {(Number(invoice.total_quantity) || 0).toLocaleString()} · Total:{' '}
-                    <span className="font-bold text-slate-900">
-                      ₹ {Number(invoice.total_amount).toFixed(2)}
-                    </span>
-                  </div>
+                  <Typography.Text strong>
+                    Generated {generatedInvoices.length} invoice
+                    {generatedInvoices.length === 1 ? '' : 's'}
+                  </Typography.Text>
+                  <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12 }}>
+                    {'Saved with server-assigned voucher numbers. Download individual PDFs or the full ZIP.'}
+                  </Typography.Text>
                 </div>
+              </Space>
+            }
+            extra={
+              <Button
+                type="primary"
+                icon={<FolderArchive size={14} />}
+                loading={isZipping}
+                onClick={handleDownloadAllZip}
+              >
+                {isZipping ? 'Creating ZIP…' : 'Download all as ZIP'}
+              </Button>
+            }
+          >
+            {zipProgress && (
+              <Alert type="info" showIcon message={zipProgress} style={{ marginBottom: 12 }} />
+            )}
 
-                <div className="flex items-center gap-2 mt-3 pt-2 border-t border-slate-100">
-                  <button
-                    onClick={() => setPreviewInvoice(invoice)}
-                    className="flex-1 flex items-center justify-center gap-1 text-[11px] font-semibold text-slate-700 hover:text-orange-600 bg-slate-50 hover:bg-slate-100 py-1.5 rounded transition-colors border border-slate-200"
+            <List
+              grid={{ gutter: 16, xs: 1, sm: 2, xl: 3 }}
+              dataSource={generatedInvoices}
+              renderItem={(invoice) => (
+                <List.Item>
+                  <Card
+                    size="small"
+                    style={{ width: '100%' }}
+                    title={<Typography.Text code>{invoice.voucher_no}</Typography.Text>}
+                    extra={
+                      <Tag color={invoice.tax_mode === 'CGST_SGST' ? 'blue' : 'purple'}>
+                        {invoice.tax_mode === 'CGST_SGST' ? 'CGST+SGST' : 'IGST'}
+                      </Tag>
+                    }
                   >
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>View Invoice</span>
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+                    <Typography.Text strong style={{ display: 'block' }}>
+                      {invoice.buyer_name}
+                    </Typography.Text>
+                    <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }}>
+                      Credits: {(Number(invoice.total_quantity) || 0).toLocaleString()}
+                    </Typography.Text>
+                    <Flex justify="space-between" align="center" style={{ marginTop: 8 }}>
+                      <Typography.Text type="secondary">Total</Typography.Text>
+                      <Typography.Text strong style={{ color: '#c2410c' }}>
+                        ₹ {Number(invoice.total_amount).toFixed(2)}
+                      </Typography.Text>
+                    </Flex>
+                    <Button
+                      block
+                      icon={<Eye size={14} />}
+                      onClick={() => setPreviewInvoice(invoice)}
+                      style={{ marginTop: 10 }}
+                    >
+                      View invoice
+                    </Button>
+                  </Card>
+                </List.Item>
+              )}
+            />
+          </Card>
+        )}
 
-      {previewInvoice && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
-          <div className="bg-white rounded-xl sm:rounded-2xl shadow-2xl max-w-4xl w-full max-h-[94vh] flex flex-col overflow-hidden">
-            <div className="p-3 sm:p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-900 text-white">
-              <div className="min-w-0">
-                <h3 className="text-xs sm:text-sm font-bold break-all">
-                  Proforma Invoice: {previewInvoice.voucher_no}
-                </h3>
-                <p className="text-[11px] text-slate-400">
-                  {previewInvoice.buyer_name} • {previewInvoice.tax_mode === 'IGST' ? 'IGST' : 'CGST+SGST'}
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  onClick={handleDownloadPreviewPdf}
-                  className="flex items-center gap-1.5 bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold py-1.5 px-2.5 rounded-lg transition-colors"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  PDF
-                </button>
-                <button
-                  onClick={() => window.print()}
-                  className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold py-1.5 px-2.5 rounded-lg transition-colors"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  Print
-                </button>
-                <button
-                  onClick={() => setPreviewInvoice(null)}
-                  className="text-slate-400 hover:text-white p-1 rounded-lg"
-                  aria-label="Close invoice preview"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="p-2 sm:p-6 overflow-auto bg-slate-100 flex justify-center">
-              <div className="bg-white p-1 sm:p-2 shadow-lg">
+        <Modal
+          open={Boolean(previewInvoice)}
+          onCancel={() => setPreviewInvoice(null)}
+          width={980}
+          style={{ top: 16 }}
+          title={
+            previewInvoice ? (
+              <Space wrap>
+                <span>Proforma Invoice</span>
+                <Typography.Text code>{previewInvoice.voucher_no}</Typography.Text>
+              </Space>
+            ) : null
+          }
+          footer={
+            previewInvoice
+              ? [
+                  <Button key="close" onClick={() => setPreviewInvoice(null)}>Close</Button>,
+                  <Button key="print" icon={<Printer size={14} />} onClick={() => window.print()}>
+                    Print
+                  </Button>,
+                  <Button
+                    key="pdf"
+                    type="primary"
+                    icon={<Download size={14} />}
+                    onClick={handleDownloadPreviewPdf}
+                  >
+                    Download PDF
+                  </Button>,
+                ]
+              : null
+          }
+        >
+          {previewInvoice && (
+            <div
+              style={{
+                maxHeight: '72vh',
+                overflow: 'auto',
+                background: '#f1f5f9',
+                padding: 16,
+                display: 'flex',
+                justifyContent: 'center',
+              }}
+            >
+              <div style={{ background: '#ffffff', padding: 8, boxShadow: '0 1px 4px rgba(15, 23, 42, 0.15)' }}>
                 <InvoiceTemplate
                   id="modal-invoice-replica"
                   invoice={previewInvoice}
@@ -1663,27 +1808,27 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                 />
               </div>
             </div>
-          </div>
-        </div>
-      )}
+          )}
+        </Modal>
 
-      {generatedInvoices.length > 0 && (
-        <div
-          id="bulk-offscreen-render"
-          aria-hidden="true"
-          style={{ position: 'absolute', left: '-9999px', top: 0, width: '820px' }}
-        >
-          {generatedInvoices.map((invoice, index) => (
-            <div
-              key={invoice.id}
-              id={`bulk-pdf-${index}`}
-              style={{ width: '820px', backgroundColor: '#ffffff' }}
-            >
-              <InvoiceTemplate invoice={invoice} companySettings={companySettings} />
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
+        {generatedInvoices.length > 0 && (
+          <div
+            id="bulk-offscreen-render"
+            aria-hidden="true"
+            style={{ position: 'absolute', left: '-9999px', top: 0, width: '820px' }}
+          >
+            {generatedInvoices.map((invoice, index) => (
+              <div
+                key={invoice.id}
+                id={`bulk-pdf-${index}`}
+                style={{ width: '820px', backgroundColor: '#ffffff' }}
+              >
+                <InvoiceTemplate invoice={invoice} companySettings={companySettings} />
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </ConfigProvider>
   );
 };

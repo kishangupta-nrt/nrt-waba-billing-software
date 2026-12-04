@@ -1,4 +1,4 @@
-import { Client, CompanySettings, Invoice, MonthlyCreditUsage } from './types';
+import { CompanySettings } from './types';
 
 export const defaultCompanySettings: CompanySettings = {
   company_name: 'NEWRISE TECHNOSYS PVT LTD',
@@ -22,8 +22,5 @@ export const defaultCompanySettings: CompanySettings = {
   current_voucher_seq: 242,
 };
 
-// Demo/sample records were removed from the production bundle. New databases
-// now start empty and only show real records fetched from the API/database.
-export const initialClients: Client[] = [];
-export const initialInvoices: Invoice[] = [];
-export const initialMonthlyUsage: MonthlyCreditUsage[] = [];
+// Demo/sample records live in the database. The browser starts empty and only
+// shows records fetched from the API.

@@ -4,9 +4,6 @@ import React, { useState, useEffect, useCallback } from 'react';
 import dynamic from 'next/dynamic';
 import { Navbar } from '@/components/Navbar';
 import { SingleInvoiceGenerator } from '@/components/SingleInvoiceGenerator';
-import { MonthlyHistory } from '@/components/MonthlyHistory';
-import { ClientManager } from '@/components/ClientManager';
-import { SettingsModal } from '@/components/SettingsModal';
 import { AuthGate } from '@/components/AuthGate';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { db } from '@/lib/db';
@@ -33,16 +30,31 @@ import {
   WifiOff,
 } from 'lucide-react';
 
+const tabLoading = (label: string) => (
+  <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+    Loading {label}…
+  </div>
+);
+
 const BulkInvoiceGenerator = dynamic(
   () => import('@/components/BulkInvoiceGenerator').then((mod) => mod.BulkInvoiceGenerator),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-        Loading batch generator…
-      </div>
-    ),
-  }
+  { ssr: false, loading: () => tabLoading('batch generator') }
+);
+
+// Hidden tabs are code-split so they are not part of the first paint payload.
+const MonthlyHistory = dynamic(
+  () => import('@/components/MonthlyHistory').then((mod) => mod.MonthlyHistory),
+  { ssr: false, loading: () => tabLoading('monthly history') }
+);
+
+const ClientManager = dynamic(
+  () => import('@/components/ClientManager').then((mod) => mod.ClientManager),
+  { ssr: false, loading: () => tabLoading('client directory') }
+);
+
+const SettingsModal = dynamic(
+  () => import('@/components/SettingsModal').then((mod) => mod.SettingsModal),
+  { ssr: false }
 );
 
 function BillingDashboard() {
@@ -57,20 +69,29 @@ function BillingDashboard() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedInvoiceForEdit, setSelectedInvoiceForEdit] = useState<Invoice | null>(null);
 
+  // Connection status is owned by this check only. It is deliberately kept out
+  // of loadData so a slow or failed data read cannot flip the badge to Offline.
+  const checkConnection = useCallback(async () => {
+    if (!config.apiUrl) {
+      setIsSupabaseConnected(false);
+      setConnectionDetail('API URL not configured (NEXT_PUBLIC_API_URL)');
+      return;
+    }
+
+    const health = await api.health();
+    if (!health) {
+      setIsSupabaseConnected(false);
+      setConnectionDetail('API unreachable');
+      return;
+    }
+
+    setIsSupabaseConnected(health.database === 'ok');
+    setConnectionDetail(`API ${health.status}, database ${health.database}`);
+  }, []);
+
   const loadData = useCallback(async () => {
     setLoadError(null);
     try {
-      const health = await api.health();
-      const databaseOk = health?.database === 'ok';
-      setIsSupabaseConnected(databaseOk);
-      setConnectionDetail(
-        health
-          ? `API ${health.status}, database ${health.database}`
-          : config.apiUrl
-            ? 'API unreachable'
-            : 'API URL not configured'
-      );
-
       const [loadedSettings, loadedClients, loadedInvoices, loadedUsage] = await Promise.all([
         db.getSettings(),
         db.getClients(),
@@ -90,40 +111,95 @@ function BillingDashboard() {
             ? err.message
             : 'Unable to load billing data';
       setLoadError(message);
-      setIsSupabaseConnected(false);
-      setConnectionDetail(config.apiUrl ? 'Data load failed' : 'API URL not configured');
+      // Only a transport failure implies the API is actually unreachable. An
+      // expired session or a rejected payload is not a database outage.
+      if (err instanceof ApiError && err.status === 0) {
+        setIsSupabaseConnected(false);
+        setConnectionDetail(
+          config.apiUrl ? 'API unreachable' : 'API URL not configured (NEXT_PUBLIC_API_URL)'
+        );
+      }
     } finally {
       setLoading(false);
     }
   }, []);
 
+  // Full refresh used by the Retry button and the Settings "Test Connection"
+  // action: re-check health and re-read data.
+  const refreshConnection = useCallback(async () => {
+    await Promise.all([checkConnection(), loadData()]);
+  }, [checkConnection, loadData]);
+
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    void Promise.all([checkConnection(), loadData()]);
+
+    // Re-check periodically so a transient outage recovers without a reload.
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void checkConnection();
+    }, 60_000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void checkConnection();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [checkConnection, loadData]);
+
+  // Targeted refresh: a write only reloads the resources it can affect, so the
+  // settings and client reads are not repeated after every invoice mutation.
+  const reloadResources = useCallback(
+    async (resources: Array<'settings' | 'clients' | 'invoices' | 'usage'>) => {
+      try {
+        const [settings, clients, invoices, usage] = await Promise.all([
+          resources.includes('settings') ? db.getSettings() : Promise.resolve(null),
+          resources.includes('clients') ? db.getClients() : Promise.resolve(null),
+          resources.includes('invoices') ? db.getInvoices() : Promise.resolve(null),
+          resources.includes('usage') ? db.getMonthlyUsage() : Promise.resolve(null),
+        ]);
+        if (settings) setCompanySettings(settings);
+        if (clients) setClients(clients);
+        if (invoices) setInvoices(invoices);
+        if (usage) setMonthlyUsage(usage);
+      } catch (err) {
+        setLoadError(
+          err instanceof ApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : 'Unable to refresh billing data'
+        );
+      }
+    },
+    []
+  );
 
   const handleSaveInvoice = async (invoice: Invoice): Promise<Invoice> => {
     const saved = await db.saveInvoice(invoice);
     setSelectedInvoiceForEdit(saved);
-    await loadData();
+    await reloadResources(['invoices', 'usage']);
     return saved;
   };
 
   const handleUpdateInvoice = async (invoice: Invoice): Promise<Invoice> => {
     const saved = await db.updateInvoice(invoice);
     setSelectedInvoiceForEdit(saved);
-    await loadData();
+    await reloadResources(['invoices', 'usage']);
     return saved;
   };
 
   const handleSaveInvoicesBatch = async (batchInvoices: Invoice[]): Promise<Invoice[]> => {
     const saved = await db.saveInvoicesBatch(batchInvoices);
-    await loadData();
+    await reloadResources(['invoices', 'usage']);
     return saved;
   };
 
   const handleUpdateUsage = async (record: MonthlyCreditUsage) => {
     await db.saveMonthlyUsageRecord(record);
-    await loadData();
+    await reloadResources(['usage']);
   };
 
   const handleCancelInvoice = async (invoice: Invoice, reason: string) => {
@@ -131,7 +207,7 @@ function BillingDashboard() {
     if (selectedInvoiceForEdit?.id === invoice.id) {
       setSelectedInvoiceForEdit(null);
     }
-    await loadData();
+    await reloadResources(['invoices', 'usage']);
   };
 
   const handleCancelInvoices = async (ids: string[], reason: string) => {
@@ -139,7 +215,7 @@ function BillingDashboard() {
     if (cancelled.includes(selectedInvoiceForEdit?.id || '')) {
       setSelectedInvoiceForEdit(null);
     }
-    await loadData();
+    await reloadResources(['invoices', 'usage']);
   };
 
   const handlePayInvoice = async (
@@ -149,7 +225,7 @@ function BillingDashboard() {
   ): Promise<Invoice> => {
     const saved = await db.payInvoice(invoice.id, proofUrl, notes);
     setSelectedInvoiceForEdit(saved);
-    await loadData();
+    await reloadResources(['invoices', 'usage']);
     return saved;
   };
 
@@ -158,12 +234,12 @@ function BillingDashboard() {
     if (selectedInvoiceForEdit?.id === invoice.id) {
       setSelectedInvoiceForEdit(null);
     }
-    await loadData();
+    await reloadResources(['invoices', 'usage']);
   };
 
   const handleDeleteUsage = async (id: string, reason: string) => {
     await db.deleteMonthlyUsage(id, reason);
-    await loadData();
+    await reloadResources(['usage']);
   };
 
   const handleRepeatInvoice = (invoice: Invoice) => {
@@ -298,12 +374,18 @@ function BillingDashboard() {
 
   const handleSaveClient = async (client: Client) => {
     await db.saveClient(client);
-    await loadData();
+    await reloadResources(['clients']);
   };
 
-  const handleDeleteClient = async (id: string) => {
-    await db.deleteClient(id);
-    await loadData();
+  const handleDeleteClient = async (id: string, reason: string) => {
+    await db.deleteClient(id, reason);
+    setClients(prev => prev.filter(client => client.id !== id));
+    setInvoices(prev =>
+      prev.map(invoice => (invoice.client_id === id ? { ...invoice, client_id: undefined } : invoice))
+    );
+    setMonthlyUsage(prev =>
+      prev.map(row => (row.client_id === id ? { ...row, client_id: null } : row))
+    );
   };
 
   const handleSaveSettings = async (settings: CompanySettings) => {
@@ -344,7 +426,7 @@ function BillingDashboard() {
               </div>
             </div>
             <button
-              onClick={loadData}
+              onClick={refreshConnection}
               className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -426,7 +508,7 @@ function BillingDashboard() {
             onSaveSettings={handleSaveSettings}
             isSupabaseConnected={isSupabaseConnected}
             connectionDetail={connectionDetail}
-            onRefreshConnection={loadData}
+            onRefreshConnection={refreshConnection}
           />
         )}
       </main>

@@ -3,7 +3,13 @@ import { getAccessToken } from './auth';
 import { defaultCompanySettings } from './mockData';
 import { Client, CompanySettings, Invoice, MonthlyCreditUsage } from './types';
 
-const REQUEST_TIMEOUT_MS = 20_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+// Render's free tier can take much longer than 8 s to wake from idle. Health is
+// allowed a long attempt and one retry so a cold start is not reported as an
+// outage; data writes keep the shorter timeout above.
+const HEALTH_TIMEOUT_MS = 25_000;
+const HEALTH_ATTEMPTS = 2;
+const HEALTH_RETRY_DELAY_MS = 2_000;
 
 export class ApiError extends Error {
   status: number;
@@ -116,23 +122,36 @@ export const api = {
   /** Health never throws so the UI can show detailed degraded status. */
   health: async (): Promise<{ status: string; database: string } | null> => {
     if (!config.apiUrl) return null;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    try {
-      const response = await fetch(`${config.apiUrl}/health`, { signal: controller.signal });
-      const payload = (await response.json().catch(() => null)) as
-        | { status?: string; database?: string }
-        | null;
-      if (!payload) return null;
-      return {
-        status: payload.status || (response.ok ? 'ok' : 'degraded'),
-        database: payload.database || 'unknown',
-      };
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
+
+    let lastResult: { status: string; database: string } | null = null;
+
+    for (let attempt = 0; attempt < HEALTH_ATTEMPTS; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+      try {
+        const response = await fetch(`${config.apiUrl}/health`, { signal: controller.signal });
+        const payload = (await response.json().catch(() => null)) as
+          | { status?: string; database?: string }
+          | null;
+        if (payload) {
+          lastResult = {
+            status: payload.status || (response.ok ? 'ok' : 'degraded'),
+            database: payload.database || 'unknown',
+          };
+          if (response.ok && lastResult.database === 'ok') return lastResult;
+        }
+      } catch {
+        // Network error or timeout: fall through to the retry.
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (attempt < HEALTH_ATTEMPTS - 1) {
+        await new Promise((resolve) => setTimeout(resolve, HEALTH_RETRY_DELAY_MS));
+      }
     }
+
+    return lastResult;
   },
 
   getSettings: async (): Promise<CompanySettings> => {
@@ -144,8 +163,11 @@ export const api = {
   getClients: () => requestAllPages<Client>('/api/clients'),
   saveClient: (client: Client) => request<Client>('/api/clients', jsonBody(client)),
   saveClientsBatch: (clients: Client[]) => request<Client[]>('/api/clients', jsonBody(clients)),
-  deleteClient: (id: string) =>
-    request<{ id: string }>(`/api/clients/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  deleteClient: (id: string, reason: string) =>
+    request<{ id: string }>(`/api/clients/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ reason }),
+    }),
 
   getInvoices: () => requestAllPages<Invoice>('/api/invoices'),
   saveInvoice: (invoice: Invoice) => request<Invoice>('/api/invoices', jsonBody(invoice)),

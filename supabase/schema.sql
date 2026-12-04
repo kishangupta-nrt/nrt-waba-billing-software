@@ -117,6 +117,30 @@ CREATE TABLE IF NOT EXISTS monthly_credit_usage (
   updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 
+-- Ensure columns exist when re-running schema.sql on an existing database
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS payment_proof_url TEXT;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS payment_notes TEXT;
+
+ALTER TABLE monthly_credit_usage ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE monthly_credit_usage ADD COLUMN IF NOT EXISTS status_reason TEXT;
+ALTER TABLE monthly_credit_usage ADD COLUMN IF NOT EXISTS payment_proof_url TEXT;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'monthly_credit_usage_status_check'
+  ) THEN
+    ALTER TABLE monthly_credit_usage
+      ADD CONSTRAINT monthly_credit_usage_status_check
+      CHECK (status IN ('pending', 'billed', 'paid', 'refused_to_pay', 'cancelled'));
+  END IF;
+END $$;
+
+UPDATE monthly_credit_usage
+SET status = 'billed'
+WHERE billed = TRUE AND status = 'pending';
+
 -- 4b. Audit trail for reason-bearing actions ----------------------------------
 CREATE TABLE IF NOT EXISTS billing_audit_log (
   id TEXT PRIMARY KEY,
@@ -392,9 +416,9 @@ BEGIN
         billed_amount = NEW.total_amount,
         tax_mode = NEW.tax_mode,
         billed = TRUE,
-        status = 'billed',
-        status_reason = NULL,
-        payment_proof_url = NULL,
+        status = CASE WHEN NEW.status = 'Paid' THEN 'paid' ELSE 'billed' END,
+        status_reason = CASE WHEN NEW.status = 'Paid' THEN NEW.payment_notes ELSE NULL END,
+        payment_proof_url = CASE WHEN NEW.status = 'Paid' THEN NEW.payment_proof_url ELSE NULL END,
         invoice_voucher_no = NEW.voucher_no,
         invoice_id = NEW.id,
         due_date = NEW.due_date,
@@ -405,11 +429,15 @@ BEGIN
       id, client_id, client_name, month, year,
       utility_credits, marketing_credits, service_credits, auth_credits,
       total_credits, rate_applied, billed_amount, tax_mode, billed, status,
+      status_reason, payment_proof_url,
       invoice_voucher_no, invoice_id, due_date, updated_at
     ) VALUES (
       'usage_' || NEW.id, NEW.client_id, NEW.buyer_name, v_month, v_year,
       NEW.total_quantity, 0, 0, 0,
-      NEW.total_quantity, ROUND(v_rate, 4), NEW.total_amount, NEW.tax_mode, TRUE, 'billed',
+      NEW.total_quantity, ROUND(v_rate, 4), NEW.total_amount, NEW.tax_mode, TRUE,
+      CASE WHEN NEW.status = 'Paid' THEN 'paid' ELSE 'billed' END,
+      CASE WHEN NEW.status = 'Paid' THEN NEW.payment_notes ELSE NULL END,
+      CASE WHEN NEW.status = 'Paid' THEN NEW.payment_proof_url ELSE NULL END,
       NEW.voucher_no, NEW.id, NEW.due_date, NOW()
     )
     ON CONFLICT (invoice_id) WHERE invoice_id IS NOT NULL DO UPDATE SET
@@ -423,9 +451,9 @@ BEGIN
       billed_amount = EXCLUDED.billed_amount,
       tax_mode = EXCLUDED.tax_mode,
       billed = TRUE,
-      status = 'billed',
-      status_reason = NULL,
-      payment_proof_url = NULL,
+      status = EXCLUDED.status,
+      status_reason = EXCLUDED.status_reason,
+      payment_proof_url = EXCLUDED.payment_proof_url,
       invoice_voucher_no = EXCLUDED.invoice_voucher_no,
       due_date = EXCLUDED.due_date,
       updated_at = NOW();

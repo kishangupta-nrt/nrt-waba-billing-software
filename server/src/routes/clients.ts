@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
 import { supabaseAdmin } from '../supabase';
-import { ClientSchema, type ClientInput } from '../schemas';
+import { ClientSchema, DeleteRecordSchema, type ClientInput } from '../schemas';
 import { fail } from '../errors';
+import { logAudit } from '../audit';
 import type { AppEnv } from '../auth';
 import { determineTaxMode } from '../../../lib/taxUtils';
 
@@ -136,10 +137,37 @@ clients.delete('/:id', async (c) => {
   const id = c.req.param('id');
   if (!id) return c.json({ success: false, error: 'Client id is required' }, 400);
 
+  let body: unknown;
   try {
-    const { error } = await supabaseAdmin.from('clients').delete().eq('id', id);
+    body = await c.req.json();
+  } catch {
+    return c.json({ success: false, error: 'A deletion reason is required' }, 400);
+  }
 
+  const parsed = DeleteRecordSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json(
+      { success: false, error: 'A deletion reason is required', issues: parsed.error.issues },
+      400
+    );
+  }
+
+  try {
+    const { data: existing, error: fetchError } = await supabaseAdmin
+      .from('clients')
+      .select('id, name')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (fetchError) return fail(c, fetchError);
+    if (!existing) return c.json({ success: false, error: 'Client not found' }, 404);
+
+    const { error } = await supabaseAdmin.from('clients').delete().eq('id', id);
     if (error) return fail(c, error);
+
+    await logAudit('client_deleted', 'client', id, parsed.data.reason, {
+      name: existing.name,
+    });
     return c.json({ success: true, id });
   } catch (err) {
     return fail(c, err);

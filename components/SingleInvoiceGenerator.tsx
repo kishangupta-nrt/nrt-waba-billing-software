@@ -178,12 +178,19 @@ export const SingleInvoiceGenerator: React.FC<SingleInvoiceGeneratorProps> = ({
 
     setBuyerName(client.name);
     setBuyerAddress(client.address || '');
-    setBuyerStateName(client.state_name);
-    setBuyerStateCode(client.state_code);
+    // Legacy records may carry an invalid code such as "00". Resolve it from
+    // the state name, then fall back to the company's state, so tax mode and
+    // the state selector stay consistent.
+    const matchedState =
+      INDIAN_STATES.find(s => s.name.toLowerCase() === (client.state_name || '').toLowerCase()) ||
+      INDIAN_STATES.find(s => s.code === (client.state_code || '').trim());
+    const stateCode = matchedState?.code || '23';
+    setBuyerStateName(matchedState?.name || client.state_name || 'Madhya Pradesh');
+    setBuyerStateCode(stateCode);
     setBuyerGstin(client.gstin || '');
     if (client.reference_category) setOtherReferences(client.reference_category);
 
-    const detectedTaxMode = determineTaxMode(client.state_code, companySettings.state_code);
+    const detectedTaxMode = determineTaxMode(stateCode, companySettings.state_code);
     setTaxMode(detectedTaxMode);
 
     if (client.default_rate) {

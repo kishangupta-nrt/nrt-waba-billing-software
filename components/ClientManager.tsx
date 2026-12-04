@@ -27,7 +27,7 @@ import { Toast } from './Toast';
 interface ClientManagerProps {
   clients: Client[];
   onSaveClient: (client: Client) => Promise<void>;
-  onDeleteClient: (id: string) => Promise<void>;
+  onDeleteClient: (id: string, reason: string) => Promise<void>;
   companyStateCode: string;
 }
 
@@ -43,6 +43,9 @@ export const ClientManager: React.FC<ClientManagerProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [pendingDeleteClient, setPendingDeleteClient] = useState<Client | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const [name, setName] = useState('');
   const [stateName, setStateName] = useState('Madhya Pradesh');
@@ -160,19 +163,32 @@ export const ClientManager: React.FC<ClientManagerProps> = ({
 
   const handleDelete = (client: Client) => {
     setActionError(null);
+    setDeleteReason('');
+    setDeleteError(null);
     setPendingDeleteClient(client);
   };
 
   const handleConfirmDelete = async () => {
     const client = pendingDeleteClient;
     if (!client) return;
-    setPendingDeleteClient(null);
+    const reason = deleteReason.trim();
+    if (!reason) {
+      setDeleteError('Please give a short reason for deleting this client.');
+      return;
+    }
+
+    setIsDeleting(true);
+    setDeleteError(null);
     try {
-      await onDeleteClient(client.id);
+      await onDeleteClient(client.id, reason);
+      setPendingDeleteClient(null);
+      setDeleteReason('');
       setSuccessMessage(`Client "${client.name}" deleted.`);
       setTimeout(() => setSuccessMessage(null), 4000);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Unable to delete client.');
+      setDeleteError(err instanceof Error ? err.message : 'Unable to delete client.');
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -262,17 +278,57 @@ export const ClientManager: React.FC<ClientManagerProps> = ({
       )}
 
       {pendingDeleteClient && (
-        <Toast
-          kind="info"
-          message={
-            <>
-              Delete client <strong>{pendingDeleteClient.name}</strong>? Existing invoices keep their own copy of the buyer details.
-            </>
-          }
-          actionLabel="Delete"
-          onAction={handleConfirmDelete}
-          onClose={() => setPendingDeleteClient(null)}
-        />
+        <div className="fixed inset-0 z-[70] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-md p-4 space-y-3">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-5 h-5 text-red-600 mt-0.5 shrink-0" />
+              <div className="text-sm text-slate-800">
+                Delete client <strong>{pendingDeleteClient.name}</strong>? Existing invoices keep
+                their own copy of the buyer details.
+              </div>
+            </div>
+
+            <label className="block text-xs font-semibold text-slate-700">
+              Reason for deletion
+              <textarea
+                value={deleteReason}
+                onChange={(e) => {
+                  setDeleteReason(e.target.value);
+                  if (deleteError) setDeleteError(null);
+                }}
+                rows={3}
+                maxLength={1000}
+                placeholder="e.g. Duplicate entry, client closed account, test record..."
+                className="mt-1 w-full rounded-lg border border-slate-300 p-2 text-xs font-normal focus:ring-2 focus:ring-red-500 focus:outline-none"
+              />
+            </label>
+
+            {deleteError && (
+              <p className="text-xs font-medium text-red-600" role="alert">
+                {deleteError}
+              </p>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteClient(null)}
+                disabled={isDeleting}
+                className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                disabled={isDeleting}
+                className="px-3 py-1.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg shadow-sm disabled:opacity-60"
+              >
+                {isDeleting ? 'Deleting…' : 'Delete client'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       <div className="relative max-w-sm">

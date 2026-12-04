@@ -5,7 +5,7 @@ services:
     plan: starter
     buildCommand: pnpm install --frozen-lockfile --prod=false && pnpm build:server
     startCommand: pnpm start:server
-    healthCheckPath: /health
+    healthCheckPath: /live
     envVars:
       - key: NODE_ENV
         value: production

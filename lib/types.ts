@@ -148,5 +148,6 @@ export interface BatchClientRow {
   voucherNo?: string;
   status?: 'pending' | 'success' | 'error';
   errorMsg?: string;
+  warningMsg?: string;
   items?: BatchLineItem[];
 }

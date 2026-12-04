@@ -128,9 +128,9 @@ export const db = {
     setLocal(CLIENTS_KEY, Array.from(map.values()));
   },
 
-  async deleteClient(id: string): Promise<void> {
+  async deleteClient(id: string, reason: string): Promise<void> {
     if (isApiEnabled()) {
-      await api.deleteClient(id);
+      await api.deleteClient(id, reason);
       return;
     }
     requireProductionApi();

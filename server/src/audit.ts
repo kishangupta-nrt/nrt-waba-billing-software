@@ -7,7 +7,7 @@ import { supabaseAdmin } from './supabase';
  */
 export async function logAudit(
   action: string,
-  entityType: 'invoice' | 'usage',
+  entityType: 'invoice' | 'usage' | 'client',
   entityId: string,
   reason?: string | null,
   details: Record<string, unknown> = {}

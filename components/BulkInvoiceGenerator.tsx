@@ -52,6 +52,98 @@ function taxModeFor(stateCode: string, companyStateCode: string) {
   return determineTaxMode(stateCode || '23', companyStateCode || '23');
 }
 
+interface ResolvedState {
+  stateCode: string;
+  stateName: string;
+  warning?: string;
+}
+
+function normalizeStateCode(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const digits = raw.replace(/\D/g, '');
+  if (digits) return digits.padStart(2, '0').slice(-2);
+  return '';
+}
+
+function resolveState(
+  rawStateName: unknown,
+  rawStateCode: unknown,
+  gstin: unknown,
+  companySettings: CompanySettings
+): ResolvedState {
+  const companyCode = isValidStateCode(companySettings.state_code || '')
+    ? companySettings.state_code
+    : '23';
+  const companyName =
+    INDIAN_STATES.find((s) => s.code === companyCode)?.name ||
+    companySettings.state_name ||
+    'Madhya Pradesh';
+  const fallback: ResolvedState = {
+    stateCode: companyCode,
+    stateName: companyName,
+    warning: `State missing/invalid; defaulted to ${companyName} (${companyCode}).`,
+  };
+
+  const name = String(rawStateName ?? '').trim();
+  const code = normalizeStateCode(rawStateCode);
+  const gstinValue = String(gstin ?? '').trim().toUpperCase();
+  const gstinPrefix = /^[0-9]{2}/.test(gstinValue) ? gstinValue.slice(0, 2) : '';
+
+  const byCode = code ? INDIAN_STATES.find((s) => s.code === code) : undefined;
+  const byName = name
+    ? INDIAN_STATES.find((s) => s.name.toLowerCase() === name.toLowerCase())
+    : undefined;
+  const byGstin = gstinPrefix ? INDIAN_STATES.find((s) => s.code === gstinPrefix) : undefined;
+
+  const resolved = byCode || byName || byGstin;
+  if (resolved) {
+    if (byCode && byName && byCode.code !== byName.code) {
+      return { stateCode: byCode.code, stateName: byCode.name };
+    }
+    return { stateCode: resolved.code, stateName: resolved.name };
+  }
+
+  if (!name && !code && !gstinPrefix) return fallback;
+  if (code === '00' || code === '0') return fallback;
+  return fallback;
+}
+
+/**
+ * Missing or inaccurate buyer details must not block invoice generation.
+ * Invalid state codes (for example "00" from an export sheet), missing state
+ * names and missing tax modes are resolved from the state name, GSTIN prefix or
+ * the company's own state. Any substitution is reported as a warning.
+ */
+function normalizeRowForGeneration(
+  row: BatchClientRow,
+  companySettings: CompanySettings
+): BatchClientRow {
+  let next: BatchClientRow = row;
+
+  if (!isValidStateCode(next.stateCode)) {
+    const resolved = resolveState(next.stateName, next.stateCode, next.gstin, companySettings);
+    next = {
+      ...next,
+      stateCode: resolved.stateCode,
+      stateName: resolved.stateName,
+      warningMsg: resolved.warning,
+    };
+  } else if (!next.stateName.trim()) {
+    next = {
+      ...next,
+      stateName: INDIAN_STATES.find(s => s.code === next.stateCode)?.name || next.stateName,
+    };
+  }
+
+  const expectedTaxMode = taxModeFor(next.stateCode, companySettings.state_code);
+  if (next.taxMode !== expectedTaxMode) {
+    next = { ...next, taxMode: expectedTaxMode };
+  }
+
+  return next;
+}
+
 function getRowItems(row: BatchClientRow, fallbackDesc: string): BatchLineItem[] {
   if (row.items && row.items.length > 0) return row.items;
   return [
@@ -452,6 +544,7 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
               stateCode: string;
               gstin: string;
               category: string;
+              warning?: string;
               items: Array<{ description: string; credits: number; rate: number }>;
             }>();
 
@@ -459,22 +552,18 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
               const rawName = (row['Client Name'] || row['Client'] || row['client_name'] || '').trim();
               if (!rawName) continue;
 
-              const rawStateName = (row['State Name'] || row['State'] || '').trim();
-              const rawStateCode = (row['State Code'] || row['state_code'] || '').trim().padStart(2, '0');
-              const matchedState = INDIAN_STATES.find(
-                state =>
-                  state.name.toLowerCase() === rawStateName.toLowerCase() ||
-                  state.code === rawStateCode
-              );
-              const stateCode = matchedState?.code || rawStateCode;
-              const stateName = matchedState?.name || rawStateName || 'Madhya Pradesh';
+              const rawStateName = (row['State Name'] || row['State'] || '');
+              const rawStateCode = row['State Code'] || row['state_code'] || row['StateCode'] || '';
+              const gstin = (row['GSTIN'] || '').trim().toUpperCase();
+              const resolvedState = resolveState(rawStateName, rawStateCode, gstin, companySettings);
+              const stateCode = resolvedState.stateCode;
+              const stateName = resolvedState.stateName;
               const creditsRaw = row['Credits Quantity'] || row['Credits'] || row['Quantity'] || '0';
               const rateRaw = row['Rate'] || row['rate'] || String(companySettings.default_rate ?? 0.365);
               const credits = Number(creditsRaw);
               const rate = Number(rateRaw);
               const safeCredits = Number.isFinite(credits) ? credits : -1;
               const safeRate = Number.isFinite(rate) ? rate : Number(companySettings.default_rate ?? 0.365);
-              const gstin = (row['GSTIN'] || '').trim().toUpperCase();
               const category = (row['Reference Category'] || row['Category'] || 'General').trim();
               const description = (row['Message Description'] || row['Description'] || billingPeriodDesc).trim();
 
@@ -486,6 +575,7 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                   stateCode,
                   gstin,
                   category,
+                  warning: resolvedState.warning,
                   items: [{ description, credits: safeCredits, rate: safeRate }],
                 });
               } else {
@@ -493,6 +583,13 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                 group.items.push({ description, credits: safeCredits, rate: safeRate });
                 if (gstin && !group.gstin) group.gstin = gstin;
                 if (category !== 'General' && group.category === 'General') group.category = category;
+                if (!isValidStateCode(group.stateCode) && isValidStateCode(stateCode)) {
+                  group.stateCode = stateCode;
+                  group.stateName = stateName;
+                  group.warning = resolvedState.warning;
+                } else if (!group.warning && resolvedState.warning) {
+                  group.warning = resolvedState.warning;
+                }
               }
             }
 
@@ -538,6 +635,7 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                 dueOn: formattedInvoiceDate,
                 status: rowError ? 'error' : 'pending',
                 errorMsg: rowError,
+                warningMsg: group.warning,
                 items: group.items.map((it, itIdx) => ({
                   id: `csv_it_${index}_${itIdx}_${Date.now()}`,
                   description: it.description,
@@ -568,9 +666,10 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
   };
 
   const rowValidationError = (row: BatchClientRow): string | null => {
-    if (!row.clientName.trim()) return 'Client name is required.';
-    if (!isValidStateCode(row.stateCode)) return `Invalid state code "${row.stateCode}".`;
-    const items = getRowItems(row, billingPeriodDesc);
+    const safeRow = normalizeRowForGeneration(row, companySettings);
+    if (!safeRow.clientName.trim()) return 'Client name is required.';
+    if (!isValidStateCode(safeRow.stateCode)) return `Invalid state code "${safeRow.stateCode}".`;
+    const items = getRowItems(safeRow, billingPeriodDesc);
     if (items.some(it => !Number.isFinite(it.credits) || it.credits < 0)) {
       return 'Item credits must be non-negative.';
     }
@@ -579,10 +678,8 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
     }
     const totalCredits = items.reduce((sum, it) => sum + (Number(it.credits) || 0), 0);
     if (totalCredits <= 0) return 'Credits must be greater than zero.';
-    const gstinCheck = validateGstin(row.gstin, row.stateCode);
+    const gstinCheck = validateGstin(safeRow.gstin, safeRow.stateCode);
     if (!gstinCheck.valid) return gstinCheck.error || 'GSTIN is invalid.';
-    const expected = taxModeFor(row.stateCode, companySettings.state_code);
-    if (row.taxMode !== expected) return `Tax mode must be ${expected === 'IGST' ? 'IGST' : 'CGST+SGST'}.`;
     return null;
   };
 
@@ -629,7 +726,8 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
         companySettings.current_voucher_seq || 242
       );
 
-      selectedRows.forEach(({ row }, batchIndex) => {
+      selectedRows.forEach(({ row: selectedRow }, batchIndex) => {
+        const row = normalizeRowForGeneration(selectedRow, companySettings);
         const voucherNo = uniqueVouchers[batchIndex];
         const hsn = companySettings.default_hsn || '998314';
 
@@ -1119,6 +1217,11 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                             PI preview: {row.voucherNo || previewPiNumbers.get(index) || '—'}
                           </span>
                         </div>
+                        {row.warningMsg && (
+                          <p className="mt-1 text-[10px] font-medium text-amber-700">
+                            {row.warningMsg}
+                          </p>
+                        )}
                         {gstinWarning && (
                           <p className="mt-1 text-[10px] font-medium text-amber-700">{gstinWarning}</p>
                         )}
@@ -1432,6 +1535,9 @@ export const BulkInvoiceGenerator: React.FC<BulkInvoiceGeneratorProps> = ({
                     </div>
                   </div>
 
+                  {row.warningMsg && (
+                    <p className="text-[10px] font-medium text-amber-700">{row.warningMsg}</p>
+                  )}
                   {rowError && <p className="text-[10px] font-medium text-red-600">{rowError}</p>}
                 </div>
               );

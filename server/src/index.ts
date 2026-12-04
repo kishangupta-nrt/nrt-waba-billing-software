@@ -15,6 +15,20 @@ import { usage } from './routes/usage';
 
 const app = new Hono<AppEnv>();
 
+// A production API that only allows localhost is a common cause of browser
+// "API unreachable" reports: curl works but the deployed frontend is blocked.
+if (env.isProduction) {
+  const onlyLocalhost =
+    env.corsOrigins.length === 0 ||
+    env.corsOrigins.every((origin) => /^https?:\/\/localhost(:\d+)?$/.test(origin));
+  if (onlyLocalhost) {
+    console.warn(
+      '[cors] CORS_ALLOWED_ORIGINS is empty or localhost-only in production. ' +
+        'Set it to the deployed frontend origin (for example https://app.example.com).'
+    );
+  }
+}
+
 if (!env.isProduction) {
   app.use('*', logger());
 }
@@ -37,6 +51,11 @@ app.use(
 
 app.get('/', (c) => c.json({ service: env.serviceName, status: 'ok' }));
 
+// Liveness only: this must never touch the database so a transient Supabase
+// problem cannot make Render restart a healthy API instance.
+app.get('/live', (c) => c.json({ status: 'ok', service: env.serviceName }));
+
+// Readiness: reports whether the database is actually reachable.
 app.route('/health', health);
 
 // Every data route requires a Supabase access token when AUTH_REQUIRED is on.

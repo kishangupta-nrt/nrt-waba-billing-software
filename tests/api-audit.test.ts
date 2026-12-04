@@ -155,6 +155,30 @@ describe('API audit - reason and sanitization', () => {
     expect(state.calls.some((call) => call.table === 'billing_audit_log')).toBe(true);
   });
 
+  it('requires a reason before deleting a client and logs the audit entry', async () => {
+    const del = (body: unknown) => ({
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    expect((await app.request('/api/clients/client_1', del({}))).status).toBe(400);
+    expect(state.calls.some((call) => call.table === 'clients' && call.op === 'delete')).toBe(false);
+
+    state.results['clients:select'] = { data: { id: 'client_1', name: 'ABC Clinic' }, error: null };
+    const res = await app.request('/api/clients/client_1', del({ reason: 'Duplicate entry' }));
+    expect(res.status).toBe(200);
+    expect(state.calls.some((call) => call.table === 'clients' && call.op === 'delete')).toBe(true);
+
+    const audit = state.calls.find((call) => call.table === 'billing_audit_log');
+    expect(audit?.values).toMatchObject({
+      action: 'client_deleted',
+      entity_type: 'client',
+      entity_id: 'client_1',
+      reason: 'Duplicate entry',
+    });
+  });
+
   it('requires a reason for refused/cancelled usage status', async () => {
     const payload = {
       client_name: 'Test Client',

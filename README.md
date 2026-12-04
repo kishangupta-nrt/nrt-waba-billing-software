@@ -153,6 +153,18 @@ Use this sequence to build and verify the application locally:
 
 These variables are needed at build time because `NEXT_PUBLIC_*` values are compiled into the static export. `public/_headers` adds security headers (including CSP) and immutable caching for `/_next/static/*`.
 
+### Troubleshooting: "Offline" badge
+
+The badge reports the Render API and its database, not the browser Supabase client. If it stays Offline:
+
+1. Confirm the deployed bundle was built with `NEXT_PUBLIC_API_URL` set. Changing it in the Cloudflare dashboard without rebuilding has no effect on a static export.
+2. Open DevTools → Network and look for a request to `{API_URL}/health`:
+   - no request → the API URL was missing at build time;
+   - CORS error → add the exact frontend origin to `CORS_ALLOWED_ORIGINS` in Render;
+   - `503` → Render cannot reach Supabase (check `SUPABASE_URL`/secret key and that the Supabase project is not paused).
+3. `GET /live` must return `200` for Render liveness; `GET /health` reports database readiness.
+4. After changing any `NEXT_PUBLIC_*` value, rebuild and redeploy the frontend.
+
 ## Project layout
 
 ```text

@@ -64,6 +64,19 @@ describe('calculateInvoiceTotals', () => {
     expect(totals.sgstAmount).toBe(2.5);
     expect(totals.totalAmount).toBe(105);
   });
+
+  it('always rounds up with a non-negative round-off', () => {
+    const totals = calculateInvoiceTotals([lineItem(1500, 0.12)], 'IGST');
+    expect(totals.subtotal).toBe(180);
+    expect(totals.igstAmount).toBe(32.4);
+    expect(totals.roundOff).toBe(0.6);
+    expect(totals.roundOff).toBeGreaterThanOrEqual(0);
+    expect(totals.totalAmount).toBe(213);
+
+    const exact = calculateInvoiceTotals([lineItem(100, 1)], 'IGST');
+    expect(exact.roundOff).toBe(0);
+    expect(exact.totalAmount).toBe(118);
+  });
 });
 
 describe('GST validation', () => {

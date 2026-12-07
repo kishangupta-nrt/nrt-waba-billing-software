@@ -326,30 +326,39 @@ DECLARE
   v_rate NUMERIC(10, 4);
 BEGIN
   IF TG_OP = 'DELETE' THEN
+    -- Remove the usage row spawned by this invoice, then cancel any manually
+    -- linked credits so a deleted PI never leaves active credit behind.
+    DELETE FROM monthly_credit_usage
+    WHERE id = 'usage_' || OLD.id;
+
     UPDATE monthly_credit_usage
     SET invoice_id = NULL,
-        invoice_voucher_no = NULL,
+        invoice_voucher_no = OLD.voucher_no,
         billed = FALSE,
-        status = 'pending',
-        status_reason = NULL,
+        status = 'cancelled',
+        status_reason = 'Invoice ' || OLD.voucher_no || ' deleted',
         payment_proof_url = NULL,
         updated_at = NOW()
     WHERE invoice_id = OLD.id;
     RETURN OLD;
   END IF;
 
-  -- A cancelled invoice releases its usage row so the account can be billed
-  -- again for the same service period without creating a duplicate.
+  -- A cancelled invoice marks its usage row as cancelled so it is no longer
+  -- counted as active/pending credits, while releasing invoice_id.
   IF NEW.status = 'Cancelled' THEN
     UPDATE monthly_credit_usage
     SET invoice_id = NULL,
-        invoice_voucher_no = NULL,
+        invoice_voucher_no = NEW.voucher_no,
         billed = FALSE,
-        status = 'pending',
-        status_reason = NULL,
+        status = 'cancelled',
+        status_reason = COALESCE(
+          NULLIF(BTRIM(NEW.cancellation_reason), ''),
+          'Invoice ' || NEW.voucher_no || ' cancelled'
+        ),
         payment_proof_url = NULL,
         updated_at = NOW()
-    WHERE invoice_id = NEW.id;
+    WHERE invoice_id = NEW.id
+       OR id = 'usage_' || NEW.id;
     RETURN NEW;
   END IF;
 
@@ -391,6 +400,7 @@ BEGIN
     FROM monthly_credit_usage
     WHERE invoice_id IS NULL
       AND billed = FALSE
+      AND status = 'pending'
       AND LOWER(month) = LOWER(v_month)
       AND year = v_year
       AND (
@@ -472,3 +482,29 @@ DROP TRIGGER IF EXISTS trg_delete_invoice_usage ON invoices;
 CREATE TRIGGER trg_delete_invoice_usage
   AFTER DELETE ON invoices
   FOR EACH ROW EXECUTE FUNCTION sync_invoice_usage();
+
+-- Reconcile usage rows for already-cancelled or already-deleted invoices.
+UPDATE monthly_credit_usage u
+SET invoice_id = NULL,
+    invoice_voucher_no = inv.voucher_no,
+    billed = FALSE,
+    status = 'cancelled',
+    status_reason = COALESCE(
+      NULLIF(BTRIM(inv.cancellation_reason), ''),
+      'Invoice ' || inv.voucher_no || ' cancelled'
+    ),
+    payment_proof_url = NULL,
+    updated_at = NOW()
+FROM invoices inv
+WHERE inv.status = 'Cancelled'
+  AND (u.invoice_id = inv.id OR u.id = 'usage_' || inv.id)
+  AND (u.status <> 'cancelled' OR u.billed = TRUE OR u.invoice_id IS NOT NULL);
+
+DELETE FROM monthly_credit_usage u
+WHERE u.id LIKE 'usage\_%' ESCAPE '\'
+  AND u.invoice_id IS NULL
+  AND u.billed = FALSE
+  AND u.status = 'pending'
+  AND NOT EXISTS (
+    SELECT 1 FROM invoices inv WHERE 'usage_' || inv.id = u.id
+  );

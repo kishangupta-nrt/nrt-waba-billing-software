@@ -88,17 +88,33 @@ function usageStatusBadge(record: MonthlyCreditUsage): {
 }
 
 function usageBreakdown(record: MonthlyCreditUsage) {
-  const subtotal = (Number(record.total_credits) || 0) * (Number(record.rate_applied) || 0);
+  const credits = Number(record.total_credits) || 0;
+  const rate = Number(record.rate_applied) || 0;
   const taxMode = record.tax_mode === 'IGST' ? 'IGST' : 'CGST_SGST';
-  const cgst = taxMode === 'CGST_SGST' ? subtotal * 0.09 : 0;
-  const sgst = taxMode === 'CGST_SGST' ? subtotal * 0.09 : 0;
-  const igst = taxMode === 'IGST' ? subtotal * 0.18 : 0;
+  const totals = calculateInvoiceTotals(
+    [
+      {
+        id: 'usage_breakdown',
+        sl_no: 1,
+        service_title: 'WhatsApp Business API',
+        service_description: '',
+        hsn_sac: '998314',
+        due_on: '',
+        quantity: credits,
+        rate,
+        per: 'NOS',
+        amount: credits * rate,
+      },
+    ],
+    taxMode
+  );
   return {
-    subtotal,
-    cgst,
-    sgst,
-    igst,
-    total: Math.round(subtotal + cgst + sgst + igst),
+    subtotal: totals.subtotal,
+    cgst: totals.cgstAmount,
+    sgst: totals.sgstAmount,
+    igst: totals.igstAmount,
+    roundOff: totals.roundOff,
+    total: totals.totalAmount,
   };
 }
 
@@ -146,9 +162,14 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedClientId, setSelectedClientId] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<Invoice['status'] | ''>('');
+  // Cancelled credits (from a cancelled or deleted PI) are audit history, not
+  // active usage, so the list opens on active rows. Users can still switch to
+  // "Cancelled" to review them.
+  const [usageStatusFilter, setUsageStatusFilter] = useState<'all' | 'active' | UsageActionStatus | 'billed'>('active');
   const [viewTab, setViewTab] = useState<'usage' | 'invoices'>('usage');
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [isSubmittingAction, setIsSubmittingAction] = useState(false);
 
   // Modal States
   const [editModalRecord, setEditModalRecord] = useState<MonthlyCreditUsage | null>(null);
@@ -214,6 +235,75 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
     [clients, selectedClientId]
   );
 
+  const invoiceById = useMemo(() => {
+    const map = new Map<string, Invoice>();
+    invoices.forEach(inv => map.set(inv.id, inv));
+    return map;
+  }, [invoices]);
+
+  const cancelledInvoiceById = useMemo(() => {
+    const map = new Map<string, Invoice>();
+    invoices.forEach(inv => {
+      if (inv.status === 'Cancelled') map.set(inv.id, inv);
+    });
+    return map;
+  }, [invoices]);
+
+  const resolveUsageState = useMemo(() => {
+    return (u: MonthlyCreditUsage): {
+      billed: boolean;
+      status: UsageActionStatus | 'billed';
+      voucherNo?: string;
+      reason?: string;
+    } => {
+      const linkedInvoiceId =
+        u.invoice_id ||
+        (u.id.startsWith('usage_') ? u.id.slice('usage_'.length) : undefined);
+      const linkedCancelled = linkedInvoiceId
+        ? cancelledInvoiceById.get(linkedInvoiceId)
+        : undefined;
+
+      if (linkedCancelled) {
+        return {
+          billed: false,
+          status: 'cancelled',
+          voucherNo: linkedCancelled.voucher_no || u.invoice_voucher_no,
+          reason:
+            linkedCancelled.cancellation_reason ||
+            u.status_reason ||
+            `Invoice ${linkedCancelled.voucher_no} cancelled`,
+        };
+      }
+
+      // A row that still points at an invoice which no longer exists is an
+      // orphan from a deleted PI. Never count it as active credit.
+      if (linkedInvoiceId && !invoiceById.has(linkedInvoiceId)) {
+        return {
+          billed: false,
+          status: 'cancelled',
+          voucherNo: u.invoice_voucher_no,
+          reason: 'Linked PI was deleted; this credit entry is no longer active.',
+        };
+      }
+
+      if (u.billed) {
+        return {
+          billed: true,
+          status: 'billed',
+          voucherNo: u.invoice_voucher_no,
+          reason: u.status_reason,
+        };
+      }
+
+      return {
+        billed: false,
+        status: u.status || 'pending',
+        voucherNo: u.invoice_voucher_no,
+        reason: u.status_reason,
+      };
+    };
+  }, [cancelledInvoiceById, invoiceById]);
+
   const filteredUsage = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     const accountName = selectedClient?.name.toLowerCase() || '';
@@ -223,13 +313,19 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
         u.client_id === selectedClientId ||
         (!!accountName && u.client_name.toLowerCase() === accountName);
       if (!matchesAccount) return false;
+      const state = resolveUsageState(u);
+      if (usageStatusFilter === 'active') {
+        if (state.status === 'cancelled' || state.status === 'refused_to_pay') return false;
+      } else if (usageStatusFilter !== 'all' && state.status !== usageStatusFilter) {
+        return false;
+      }
       if (!query) return true;
       return (
         u.client_name.toLowerCase().includes(query) ||
-        (u.invoice_voucher_no || '').toLowerCase().includes(query)
+        (state.voucherNo || '').toLowerCase().includes(query)
       );
     });
-  }, [periodUsage, searchQuery, selectedClientId, selectedClient]);
+  }, [periodUsage, searchQuery, selectedClientId, selectedClient, resolveUsageState, usageStatusFilter]);
 
   const periodInvoices = useMemo(() => {
     return invoices.filter(inv => {
@@ -258,22 +354,26 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
   }, [periodInvoices, searchQuery, selectedClientId, selectedClient, statusFilter]);
 
   const stats = useMemo(() => {
-    const totalCredits = filteredUsage.reduce((acc, u) => acc + (Number(u.total_credits) || 0), 0);
-    const isSettled = (u: MonthlyCreditUsage) => u.billed || u.status === 'paid';
-    const isPending = (u: MonthlyCreditUsage) =>
-      !u.billed && (!u.status || u.status === 'pending');
+    const resolved = filteredUsage.map(u => ({ row: u, state: resolveUsageState(u) }));
+    const activeUsage = resolved.filter(({ state }) => state.status !== 'cancelled');
+    const totalCredits = activeUsage.reduce((acc, { row }) => acc + (Number(row.total_credits) || 0), 0);
+    const isSettled = (state: ReturnType<typeof resolveUsageState>) =>
+      state.billed || state.status === 'paid';
+    const isPending = (state: ReturnType<typeof resolveUsageState>) =>
+      !state.billed && state.status === 'pending';
 
-    const totalBilledAmt = filteredUsage
-      .filter(isSettled)
-      .reduce((acc, u) => acc + usageBreakdown(u).total, 0);
-    const totalPendingAmt = filteredUsage
-      .filter(isPending)
-      .reduce((acc, u) => acc + usageBreakdown(u).total, 0);
-    const billedCount = filteredUsage.filter(isSettled).length;
-    const pendingCount = filteredUsage.filter(isPending).length;
+    const totalBilledAmt = activeUsage
+      .filter(({ state }) => isSettled(state))
+      .reduce((acc, { row }) => acc + usageBreakdown(row).total, 0);
+    const totalPendingAmt = activeUsage
+      .filter(({ state }) => isPending(state))
+      .reduce((acc, { row }) => acc + usageBreakdown(row).total, 0);
+    const billedCount = activeUsage.filter(({ state }) => isSettled(state)).length;
+    const pendingCount = activeUsage.filter(({ state }) => isPending(state)).length;
+    const cancelledCount = resolved.length - activeUsage.length;
 
-    return { totalCredits, totalBilledAmt, totalPendingAmt, billedCount, pendingCount };
-  }, [filteredUsage]);
+    return { totalCredits, totalBilledAmt, totalPendingAmt, billedCount, pendingCount, cancelledCount };
+  }, [filteredUsage, resolveUsageState]);
 
   const referencedClients = useMemo(() => {
     const ids = new Set<string>();
@@ -295,6 +395,7 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
       return;
     }
     setActionError(null);
+    setIsSubmittingAction(true);
     try {
       if (isBulkCancelMode) {
         if (!onCancelInvoices || selectedInvoiceIds.size === 0) return;
@@ -313,6 +414,8 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
       setActionSuccess(isBulkCancelMode ? 'Selected invoices cancelled.' : 'Invoice cancelled.');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to cancel invoice(s).');
+    } finally {
+      setIsSubmittingAction(false);
     }
   };
 
@@ -323,6 +426,7 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
       return;
     }
     setActionError(null);
+    setIsSubmittingAction(true);
     try {
       await onDeleteInvoice(deleteInvoiceModal, deleteInvoiceReason.trim());
       setDeleteInvoiceModal(null);
@@ -336,6 +440,8 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
       setActionSuccess(`Invoice ${deleteInvoiceModal.voucher_no} deleted.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to delete invoice.');
+    } finally {
+      setIsSubmittingAction(false);
     }
   };
 
@@ -346,6 +452,7 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
       return;
     }
     setActionError(null);
+    setIsSubmittingAction(true);
     try {
       await onDeleteUsage(deleteUsageModal.id, deleteUsageReason.trim());
       setDeleteUsageModal(null);
@@ -354,12 +461,15 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
       setActionSuccess('Credit usage entry deleted.');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to delete usage entry.');
+    } finally {
+      setIsSubmittingAction(false);
     }
   };
 
   const handleExecuteSavePaid = async () => {
     if (!paidModalInvoice || !onPayInvoice) return;
     setActionError(null);
+    setIsSubmittingAction(true);
     try {
       await onPayInvoice(paidModalInvoice, paidProofUrl || undefined, paidNotes || undefined);
       setPaidModalInvoice(null);
@@ -368,6 +478,8 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
       setActionSuccess('Invoice marked as paid.');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to mark invoice as paid.');
+    } finally {
+      setIsSubmittingAction(false);
     }
   };
 
@@ -379,6 +491,7 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
       return;
     }
     setActionError(null);
+    setIsSubmittingAction(true);
     try {
       const updated: MonthlyCreditUsage = {
         ...usageActionRecord,
@@ -396,6 +509,8 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
       setActionSuccess('Credit usage status saved.');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to update credit usage status.');
+    } finally {
+      setIsSubmittingAction(false);
     }
   };
 
@@ -570,15 +685,20 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
             usage_records: periodUsage.length,
             invoices: periodInvoices.length,
             clients: referencedClients.length,
-            total_credits: periodUsage.reduce(
-              (acc, u) => acc + (Number(u.total_credits) || 0),
-              0
-            ),
+            total_credits: periodUsage
+              .filter(u => resolveUsageState(u).status !== 'cancelled')
+              .reduce((acc, u) => acc + (Number(u.total_credits) || 0), 0),
             billed_amount: periodUsage
-              .filter(u => u.billed)
+              .filter(u => {
+                const state = resolveUsageState(u);
+                return state.billed || state.status === 'paid';
+              })
               .reduce((acc, u) => acc + usageBreakdown(u).total, 0),
             pending_amount: periodUsage
-              .filter(u => !u.billed)
+              .filter(u => {
+                const state = resolveUsageState(u);
+                return !state.billed && state.status === 'pending';
+              })
               .reduce((acc, u) => acc + usageBreakdown(u).total, 0),
           },
         },
@@ -658,7 +778,26 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
               ))}
             </select>
 
-            {viewTab === 'invoices' && (
+            {viewTab === 'usage' ? (
+              <select
+                value={usageStatusFilter}
+                onChange={(e) =>
+                  setUsageStatusFilter(
+                    e.target.value as 'all' | 'active' | UsageActionStatus | 'billed'
+                  )
+                }
+                aria-label="Filter by credit status"
+                className="text-xs font-semibold rounded-lg border border-slate-300 p-2 bg-slate-50 text-slate-800 focus:outline-none focus:ring-2 focus:ring-orange-500"
+              >
+                <option value="all">All credit statuses</option>
+                <option value="active">Active only</option>
+                <option value="pending">Pending</option>
+                <option value="billed">Billed</option>
+                <option value="paid">Paid</option>
+                <option value="refused_to_pay">Refused</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+            ) : (
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as Invoice['status'] | '')}
@@ -709,7 +848,11 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
             <div className="text-base sm:text-lg font-bold font-mono text-slate-800 mt-1">
               {stats.totalCredits.toLocaleString()}
             </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">{selectedPeriodLabel}</div>
+            <div className="text-[10px] text-slate-400 mt-0.5">
+              {stats.cancelledCount > 0
+                ? `${selectedPeriodLabel} • ${stats.cancelledCount} cancelled excl.`
+                : selectedPeriodLabel}
+            </div>
           </div>
 
           <div className="bg-slate-50 rounded-xl p-3 border border-slate-200">
@@ -816,18 +959,25 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                 ) : (
                   filteredUsage.map(rec => {
                     const tax = usageBreakdown(rec);
+                    const state = resolveUsageState(rec);
+                    const isCancelled = state.status === 'cancelled';
                     return (
-                      <tr key={rec.id} className="hover:bg-slate-50 transition-colors align-top">
+                      <tr
+                        key={rec.id}
+                        className={`hover:bg-slate-50 transition-colors align-top ${
+                          isCancelled ? 'bg-slate-50/70 opacity-75' : ''
+                        }`}
+                      >
                         <td className="p-3">
                           <div className="font-bold text-slate-900 text-xs">{rec.client_name}</div>
-                          {rec.invoice_voucher_no && (
+                          {state.voucherNo && (
                             <div className="text-[10px] text-orange-600 font-mono mt-0.5">
-                              Voucher: {rec.invoice_voucher_no}
+                              Voucher: {state.voucherNo}
                             </div>
                           )}
-                          {rec.status_reason && (
+                          {state.reason && (
                             <div className="text-[10px] text-slate-500 mt-0.5 max-w-[220px] break-words">
-                              Note: {rec.status_reason}
+                              Note: {state.reason}
                             </div>
                           )}
                           {rec.payment_proof_url && (
@@ -837,7 +987,7 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                                 setProofPreviewModal({
                                   title: `Payment Proof — ${rec.client_name}`,
                                   url: rec.payment_proof_url!,
-                                  notes: rec.status_reason,
+                                  notes: state.reason,
                                 })
                               }
                               className="mt-0.5 text-[10px] font-semibold text-emerald-700 hover:underline"
@@ -870,23 +1020,23 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                           {tax.total.toFixed(2)}
                         </td>
                         <td className="p-3 text-center">
-                          {rec.billed ? (
+                          {state.billed ? (
                             <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">
                               <CheckCircle className="w-3 h-3" />
                               Billed
                             </span>
-                          ) : rec.status === 'paid' ? (
+                          ) : state.status === 'paid' ? (
                             <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">
                               <CheckCircle className="w-3 h-3" />
                               Paid
                             </span>
-                          ) : rec.status === 'refused_to_pay' ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-red-700 bg-red-100 px-2 py-0.5 rounded-full" title={rec.status_reason || 'Refused to pay'}>
+                          ) : state.status === 'refused_to_pay' ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-red-700 bg-red-100 px-2 py-0.5 rounded-full" title={state.reason || 'Refused to pay'}>
                               <Ban className="w-3 h-3" />
                               Refused
                             </span>
-                          ) : rec.status === 'cancelled' ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-700 bg-slate-200 px-2 py-0.5 rounded-full" title={rec.status_reason || 'Cancelled'}>
+                          ) : state.status === 'cancelled' ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-700 bg-slate-200 px-2 py-0.5 rounded-full" title={state.reason || 'Cancelled'}>
                               <X className="w-3 h-3" />
                               Cancelled
                             </span>
@@ -899,9 +1049,9 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                         </td>
                         <td className="p-3 text-center">
                           <div className="flex items-center justify-center gap-1">
-                            {rec.billed ? (
+                            {state.billed ? (
                               <button
-                                onClick={() => handleViewInvoice(rec.invoice_voucher_no, rec.invoice_id)}
+                                onClick={() => handleViewInvoice(state.voucherNo, rec.invoice_id)}
                                 className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 hover:text-orange-600 bg-slate-100 hover:bg-slate-200 px-2 py-1 rounded transition-colors"
                                 title="View invoice"
                               >
@@ -910,19 +1060,21 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                               </button>
                             ) : (
                               <>
-                                <button
-                                  onClick={() => onGenerateInvoiceFromUsage(rec)}
-                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-white bg-orange-600 hover:bg-orange-700 px-2 py-1 rounded transition-colors"
-                                  title="Generate invoice"
-                                >
-                                  <FileText className="w-3 h-3" />
-                                  Bill
-                                </button>
+                                {!isCancelled && (
+                                  <button
+                                    onClick={() => onGenerateInvoiceFromUsage(rec)}
+                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-white bg-orange-600 hover:bg-orange-700 px-2 py-1 rounded transition-colors"
+                                    title="Generate invoice"
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    Bill
+                                  </button>
+                                )}
                                 <button
                                   onClick={() => {
                                     setUsageActionRecord(rec);
-                                    setUsageNewStatus(rec.status === 'paid' ? 'paid' : 'refused_to_pay');
-                                    setUsageReason(rec.status_reason || '');
+                                    setUsageNewStatus(state.status === 'paid' ? 'paid' : isCancelled ? 'pending' : 'refused_to_pay');
+                                    setUsageReason(state.reason || '');
                                     setUsageProofUrl(rec.payment_proof_url || '');
                                     setActionError(null);
                                   }}
@@ -947,9 +1099,9 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
 
                             <button
                               onClick={() => handleOpenEdit(rec)}
-                              disabled={rec.billed}
+                              disabled={state.billed || isCancelled}
                               className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 bg-slate-100 hover:bg-slate-200 px-2 py-1 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                              title={rec.billed ? 'Linked to an invoice — edit the invoice instead' : 'Edit rate or credits'}
+                              title={state.billed ? 'Linked to an invoice — edit the invoice instead' : isCancelled ? 'Cancelled record' : 'Edit rate or credits'}
                             >
                               <Edit3 className="w-3 h-3" />
                             </button>
@@ -971,22 +1123,30 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
             ) : (
               filteredUsage.map(rec => {
                 const tax = usageBreakdown(rec);
+                const state = resolveUsageState(rec);
+                const isCancelled = state.status === 'cancelled';
+                const badge = usageStatusBadge({
+                  ...rec,
+                  billed: state.billed,
+                  status: state.status === 'billed' ? 'billed' : state.status,
+                  status_reason: state.reason,
+                });
                 return (
-                  <div key={rec.id} className="p-4 space-y-2">
+                  <div key={rec.id} className={`p-4 space-y-2 ${isCancelled ? 'bg-slate-50/70 opacity-75' : ''}`}>
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="font-bold text-slate-900 text-sm break-words">{rec.client_name}</div>
-                        {rec.invoice_voucher_no && (
+                        {state.voucherNo && (
                           <div className="text-[10px] text-orange-600 font-mono break-all">
-                            {rec.invoice_voucher_no}
+                            {state.voucherNo}
                           </div>
                         )}
                       </div>
                       <span
-                        className={`shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full ${usageStatusBadge(rec).className}`}
-                        title={usageStatusBadge(rec).title}
+                        className={`shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full ${badge.className}`}
+                        title={badge.title}
                       >
-                        {usageStatusBadge(rec).label}
+                        {badge.label}
                       </span>
                     </div>
 
@@ -1032,15 +1192,15 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                     </div>
 
                     <div className="flex gap-2 pt-1">
-                      {rec.billed ? (
+                      {state.billed ? (
                         <button
-                          onClick={() => handleViewInvoice(rec.invoice_voucher_no, rec.invoice_id)}
+                          onClick={() => handleViewInvoice(state.voucherNo, rec.invoice_id)}
                           className="flex-1 inline-flex items-center justify-center gap-1 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 px-2 py-2 rounded-lg"
                         >
                           <Eye className="w-3.5 h-3.5" />
                           View
                         </button>
-                      ) : (
+                      ) : !isCancelled ? (
                         <button
                           onClick={() => onGenerateInvoiceFromUsage(rec)}
                           className="flex-1 inline-flex items-center justify-center gap-1 text-xs font-semibold text-white bg-orange-600 hover:bg-orange-700 px-2 py-2 rounded-lg"
@@ -1048,22 +1208,22 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                           <FileText className="w-3.5 h-3.5" />
                           Bill Now
                         </button>
-                      )}
+                      ) : null}
                       <button
                         onClick={() => handleOpenEdit(rec)}
-                        disabled={rec.billed}
+                        disabled={state.billed || isCancelled}
                         className="inline-flex items-center justify-center gap-1 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                         Edit
                       </button>
-                      {!rec.billed && (
+                      {!state.billed && (
                         <>
                           <button
                             onClick={() => {
                               setUsageActionRecord(rec);
-                              setUsageNewStatus(rec.status === 'paid' ? 'paid' : 'refused_to_pay');
-                              setUsageReason(rec.status_reason || '');
+                              setUsageNewStatus(state.status === 'paid' ? 'paid' : isCancelled ? 'pending' : 'refused_to_pay');
+                              setUsageReason(state.reason || '');
                               setUsageProofUrl(rec.payment_proof_url || '');
                               setActionError(null);
                             }}
@@ -1200,7 +1360,10 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                               <div className="text-blue-700">SGST: {tax.sgst.toFixed(2)}</div>
                             </>
                           )}
-                          <div className="text-slate-500">Round: {(Number(inv.round_off) || 0).toFixed(2)}</div>
+                          <div className="text-slate-500">
+                            Round: {(Number(inv.round_off) || 0) > 0 ? '+' : ''}
+                            {(Number(inv.round_off) || 0).toFixed(2)}
+                          </div>
                         </td>
                         <td className="p-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
                           {tax.total.toFixed(2)}
@@ -1254,6 +1417,7 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                                   setCancelModalInvoice(inv);
                                   setIsBulkCancelMode(false);
                                   setCancelReason('Client requested cancellation');
+                                  setActionError(null);
                                 }}
                                 className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 hover:text-amber-800 bg-amber-50 hover:bg-amber-100 px-2 py-1 rounded transition-colors"
                                 title="Cancel this invoice with audit reason"
@@ -1346,7 +1510,10 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                       )}
                       <div className="flex justify-between text-slate-600">
                         <span>Round Off</span>
-                        <span>₹ {(Number(inv.round_off) || 0).toFixed(2)}</span>
+                        <span>
+                          ₹ {(Number(inv.round_off) || 0) > 0 ? '+' : ''}
+                          {(Number(inv.round_off) || 0).toFixed(2)}
+                        </span>
                       </div>
                       <div className="flex justify-between border-t pt-1 font-bold text-slate-900">
                         <span>Total</span>
@@ -1541,7 +1708,10 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                 )}
                 <div className="flex justify-between text-slate-500">
                   <span>Round Off</span>
-                  <span>{editPreview.roundOff.toFixed(2)}</span>
+                  <span>
+                    {editPreview.roundOff > 0 ? '+' : ''}
+                    {editPreview.roundOff.toFixed(2)}
+                  </span>
                 </div>
                 <div className="flex justify-between font-bold text-slate-900 border-t pt-1">
                   <span>Total</span>
@@ -1593,9 +1763,9 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
             </div>
             <p className="text-xs text-slate-600">
               {isBulkCancelMode ? (
-                <>All selected invoices will receive the same reason. Cancelled invoices stay in records as void and their monthly usage returns to pending.</>
+                <>All selected invoices will receive the same reason. Cancelled invoices stay in records as void and their monthly credits are marked cancelled, not active.</>
               ) : (
-                <>Cancelling will keep the invoice in records with status <strong>Cancelled</strong>, void the tax liability, and release the monthly usage back to pending.</>
+                <>Cancelling will keep the invoice in records with status <strong>Cancelled</strong>, void the tax liability, and mark the linked monthly usage as <strong>cancelled</strong> so it no longer counts as active credit.</>
               )}
             </p>
             <div>
@@ -1610,6 +1780,11 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                 className="w-full text-xs rounded-lg border border-slate-300 p-2 focus:ring-2 focus:ring-orange-500"
               />
             </div>
+            {actionError && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {actionError}
+              </p>
+            )}
             <div className="flex justify-end gap-2 pt-2 border-t">
               <button
                 type="button"
@@ -1617,17 +1792,18 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                   setCancelModalInvoice(null);
                   setIsBulkCancelMode(false);
                 }}
-                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                disabled={isSubmittingAction}
+                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 disabled:opacity-50 rounded-lg"
               >
                 Back
               </button>
               <button
                 type="button"
                 onClick={handleExecuteCancelInvoice}
-                disabled={!cancelReason.trim()}
+                disabled={!cancelReason.trim() || isSubmittingAction}
                 className="px-4 py-1.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg shadow-sm"
               >
-                Confirm Cancellation
+                {isSubmittingAction ? 'Cancelling…' : 'Confirm Cancellation'}
               </button>
             </div>
           </div>
@@ -1652,7 +1828,7 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
               </button>
             </div>
             <p className="text-xs text-slate-600">
-              This permanently removes the PI and releases its monthly usage back to pending. Use this when a PI was generated with an error; use <strong>Cancel</strong> when the PI was legitimately issued and later voided.
+              This permanently removes the PI and deletes its auto-generated credit entry (or returns a manual credit entry to pending). Use this when a PI was generated with an error; use <strong>Cancel</strong> when the PI was legitimately issued and later voided.
             </p>
             <div>
               <label htmlFor="delete-invoice-reason" className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1667,21 +1843,27 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                 className="w-full text-xs rounded-lg border border-slate-300 p-2 focus:ring-2 focus:ring-orange-500"
               />
             </div>
+            {actionError && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {actionError}
+              </p>
+            )}
             <div className="flex justify-end gap-2 pt-2 border-t">
               <button
                 type="button"
                 onClick={() => setDeleteInvoiceModal(null)}
-                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                disabled={isSubmittingAction}
+                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 disabled:opacity-50 rounded-lg"
               >
                 Back
               </button>
               <button
                 type="button"
                 onClick={handleExecuteDeleteInvoice}
-                disabled={!deleteInvoiceReason.trim()}
+                disabled={!deleteInvoiceReason.trim() || isSubmittingAction}
                 className="px-4 py-1.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg shadow-sm"
               >
-                Permanently Delete
+                {isSubmittingAction ? 'Deleting…' : 'Permanently Delete'}
               </button>
             </div>
           </div>
@@ -1721,21 +1903,27 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                 className="w-full text-xs rounded-lg border border-slate-300 p-2 focus:ring-2 focus:ring-orange-500"
               />
             </div>
+            {actionError && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {actionError}
+              </p>
+            )}
             <div className="flex justify-end gap-2 pt-2 border-t">
               <button
                 type="button"
                 onClick={() => setDeleteUsageModal(null)}
-                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                disabled={isSubmittingAction}
+                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 disabled:opacity-50 rounded-lg"
               >
                 Back
               </button>
               <button
                 type="button"
                 onClick={handleExecuteDeleteUsage}
-                disabled={!deleteUsageReason.trim()}
+                disabled={!deleteUsageReason.trim() || isSubmittingAction}
                 className="px-4 py-1.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg shadow-sm"
               >
-                Permanently Delete
+                {isSubmittingAction ? 'Deleting…' : 'Permanently Delete'}
               </button>
             </div>
           </div>
@@ -1818,20 +2006,27 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
               />
             </div>
 
+            {actionError && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {actionError}
+              </p>
+            )}
             <div className="flex justify-end gap-2 pt-2 border-t">
               <button
                 type="button"
                 onClick={() => setPaidModalInvoice(null)}
-                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                disabled={isSubmittingAction}
+                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 disabled:opacity-50 rounded-lg"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleExecuteSavePaid}
-                className="px-4 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-sm"
+                disabled={isSubmittingAction}
+                className="px-4 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg shadow-sm"
               >
-                Mark as Paid
+                {isSubmittingAction ? 'Saving…' : 'Mark as Paid'}
               </button>
             </div>
           </div>
@@ -1921,6 +2116,11 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
               </div>
             )}
 
+            {actionError && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {actionError}
+              </p>
+            )}
             <div className="flex justify-between gap-2 pt-2 border-t">
               {onDeleteUsage ? (
                 <button
@@ -1931,7 +2131,8 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                     setUsageActionRecord(null);
                     setActionError(null);
                   }}
-                  className="px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 rounded-lg"
+                  disabled={isSubmittingAction}
+                  className="px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50 rounded-lg"
                 >
                   Delete Entry…
                 </button>
@@ -1942,7 +2143,8 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                 <button
                   type="button"
                   onClick={() => setUsageActionRecord(null)}
-                  className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                  disabled={isSubmittingAction}
+                  className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 disabled:opacity-50 rounded-lg"
                 >
                   Cancel
                 </button>
@@ -1950,12 +2152,13 @@ export const MonthlyHistory: React.FC<MonthlyHistoryProps> = ({
                   type="button"
                   onClick={handleExecuteUsageStatus}
                   disabled={
-                    (usageNewStatus === 'refused_to_pay' || usageNewStatus === 'cancelled') &&
-                    !usageReason.trim()
+                    isSubmittingAction ||
+                    ((usageNewStatus === 'refused_to_pay' || usageNewStatus === 'cancelled') &&
+                      !usageReason.trim())
                   }
                   className="px-4 py-1.5 text-xs font-bold text-white bg-orange-600 hover:bg-orange-700 disabled:opacity-50 rounded-lg shadow-sm"
                 >
-                  Save Status
+                  {isSubmittingAction ? 'Saving…' : 'Save Status'}
                 </button>
               </div>
             </div>

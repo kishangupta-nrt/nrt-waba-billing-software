@@ -263,7 +263,7 @@ export const InvoiceTemplate: React.FC<InvoiceTemplateProps> = ({
             <td className="border-r border-black"></td>
             <td className="border-r border-black"></td>
             <td className="text-right p-1 pr-2 font-bold whitespace-nowrap">
-              {(Number(invoice.round_off) || 0) >= 0 ? '+' : ''}
+              {(Number(invoice.round_off) || 0) > 0 ? '+' : ''}
               {number(invoice.round_off, 2)}
             </td>
           </tr>

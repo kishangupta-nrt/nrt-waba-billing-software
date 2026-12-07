@@ -174,8 +174,9 @@ export function calculateInvoiceTotals(
   }
 
   const rawTotal = subtotal + cgstAmount + sgstAmount + igstAmount;
-  const roundedTotal = Math.round(rawTotal);
-  const roundOff = Number((roundedTotal - rawTotal).toFixed(4));
+  const cleanRawTotal = Number(rawTotal.toFixed(4));
+  const roundedTotal = Math.ceil(cleanRawTotal);
+  const roundOff = Number((roundedTotal - cleanRawTotal).toFixed(4));
 
   return {
     subtotal: Number(subtotal.toFixed(4)),

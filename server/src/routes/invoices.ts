@@ -213,21 +213,74 @@ invoices.post('/cancel', async (c) => {
     const uniqueIds = Array.from(new Set(ids));
     const { data: existing, error: fetchError } = await supabaseAdmin
       .from('invoices')
-      .select('id, status')
+      .select('id, status, voucher_no')
       .in('id', uniqueIds);
 
     if (fetchError) return fail(c, fetchError);
 
-    const toCancel = (existing ?? [])
-      .filter((row) => row.status !== 'Cancelled')
-      .map((row) => row.id);
+    const toCancelRows = (existing ?? []).filter((row) => row.status !== 'Cancelled');
+    const toCancel = toCancelRows.map((row) => row.id);
 
     if (toCancel.length > 0) {
+      // Read linked usage rows before the invoice update. Older installed
+      // triggers clear invoice_id during the update, so a post-update lookup
+      // could no longer find manual usage rows that must be marked cancelled.
+      const { data: linkedUsage, error: linkedUsageError } = await supabaseAdmin
+        .from('monthly_credit_usage')
+        .select('id, invoice_id')
+        .in('invoice_id', toCancel);
+      if (linkedUsageError) return fail(c, linkedUsageError);
+
       const { error } = await supabaseAdmin
         .from('invoices')
         .update({ status: 'Cancelled', cancellation_reason: reason })
         .in('id', toCancel);
       if (error) return fail(c, error);
+
+      const usageIdsByInvoice = new Map<string, Set<string>>();
+      toCancel.forEach((invId) => {
+        usageIdsByInvoice.set(invId, new Set([`usage_${invId}`]));
+      });
+      (linkedUsage ?? []).forEach((row) => {
+        if (!row.invoice_id) return;
+        const bucket = usageIdsByInvoice.get(row.invoice_id);
+        if (bucket) bucket.add(row.id);
+      });
+
+      // Update each invoice's usage rows with that invoice's voucher number so
+      // cancelled credits remain traceable to the PI that was voided.
+      await Promise.all(
+        toCancelRows.map(async (row) => {
+          const usageIds = Array.from(usageIdsByInvoice.get(row.id) ?? []);
+          if (usageIds.length === 0) return;
+          const { error: usageError } = await supabaseAdmin
+            .from('monthly_credit_usage')
+            .update({
+              billed: false,
+              status: 'cancelled',
+              status_reason: reason,
+              payment_proof_url: null,
+              invoice_id: null,
+              invoice_voucher_no: row.voucher_no || null,
+            })
+            .in('id', usageIds);
+          if (usageError) throw usageError;
+        })
+      );
+
+      // Safety net for any row linked after the read above.
+      const { error: usageByInvErr } = await supabaseAdmin
+        .from('monthly_credit_usage')
+        .update({
+          billed: false,
+          status: 'cancelled',
+          status_reason: reason,
+          payment_proof_url: null,
+          invoice_id: null,
+        })
+        .in('invoice_id', toCancel);
+      if (usageByInvErr) return fail(c, usageByInvErr);
+
       await Promise.all(
         toCancel.map((id) => logAudit('invoice_cancelled', 'invoice', id, reason))
       );
@@ -328,22 +381,35 @@ invoices.post('/:id/delete', async (c) => {
     if (fetchError) return fail(c, fetchError);
     if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
 
-    // Release any monthly usage linked to this invoice.
-    const { error: releaseError } = await supabaseAdmin
+    // Delete the PI first so a trigger failure cannot leave the linked credit
+    // rows detached from an invoice that still exists.
+    const { error } = await supabaseAdmin.from('invoices').delete().eq('id', id);
+    if (error) return fail(c, error);
+
+    // The current DB trigger removes the auto-created usage row and cancels
+    // manual usage. These statements also cover databases where the trigger is
+    // missing or older, and deleting a missing row is a harmless no-op.
+    const { error: deleteUsageError } = await supabaseAdmin
+      .from('monthly_credit_usage')
+      .delete()
+      .eq('id', `usage_${id}`);
+    if (deleteUsageError) return fail(c, deleteUsageError);
+
+    // Deleting a PI must not leave its credits as active usage. Mark any
+    // manually linked rows cancelled (with the PI number kept for traceability)
+    // instead of returning them to the billable pending pool.
+    const { error: cancelUsageError } = await supabaseAdmin
       .from('monthly_credit_usage')
       .update({
         billed: false,
-        status: 'pending',
-        status_reason: null,
+        status: 'cancelled',
+        status_reason: parsed.data.reason,
         payment_proof_url: null,
         invoice_id: null,
-        invoice_voucher_no: null,
+        invoice_voucher_no: existing.voucher_no || null,
       })
       .eq('invoice_id', id);
-    if (releaseError) return fail(c, releaseError);
-
-    const { error } = await supabaseAdmin.from('invoices').delete().eq('id', id);
-    if (error) return fail(c, error);
+    if (cancelUsageError) return fail(c, cancelUsageError);
 
     await logAudit('invoice_deleted', 'invoice', id, parsed.data.reason, {
       voucher_no: existing.voucher_no,
@@ -385,6 +451,15 @@ invoices.post('/:id/cancel', async (c) => {
     if (!existing) return c.json({ success: false, error: 'Invoice not found' }, 404);
     if (existing.status === 'Cancelled') return c.json({ success: true, data: existing });
 
+    // Read linked usage rows before the update: older triggers clear invoice_id
+    // while cancelling, which would otherwise hide manual usage rows from the
+    // cleanup below.
+    const { data: linkedUsage, error: linkedUsageError } = await supabaseAdmin
+      .from('monthly_credit_usage')
+      .select('id, invoice_id')
+      .eq('invoice_id', id);
+    if (linkedUsageError) return fail(c, linkedUsageError);
+
     const { data, error } = await supabaseAdmin
       .from('invoices')
       .update({ status: 'Cancelled', cancellation_reason: reason })
@@ -393,6 +468,32 @@ invoices.post('/:id/cancel', async (c) => {
       .maybeSingle();
 
     if (error) return fail(c, error);
+
+    const usageCancelPatch = {
+      billed: false,
+      status: 'cancelled',
+      status_reason: reason,
+      payment_proof_url: null,
+      invoice_id: null,
+      invoice_voucher_no: existing.voucher_no || null,
+    };
+    const usageIds = new Set<string>([`usage_${id}`]);
+    (linkedUsage ?? []).forEach((row) => {
+      if (row.id) usageIds.add(row.id);
+    });
+    const { error: usageByIdErr } = await supabaseAdmin
+      .from('monthly_credit_usage')
+      .update(usageCancelPatch)
+      .in('id', Array.from(usageIds));
+    if (usageByIdErr) return fail(c, usageByIdErr);
+
+    // Safety net for any row linked after the read above.
+    const { error: usageByInvErr } = await supabaseAdmin
+      .from('monthly_credit_usage')
+      .update(usageCancelPatch)
+      .eq('invoice_id', id);
+    if (usageByInvErr) return fail(c, usageByInvErr);
+
     await logAudit('invoice_cancelled', 'invoice', id, reason);
     return c.json({ success: true, data });
   } catch (err) {

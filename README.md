@@ -78,7 +78,7 @@ PORT=8787
 ### 3. Set up the database
 
 - New project: run `supabase/schema.sql` in the Supabase SQL Editor.
-- Existing project: run every file in `supabase/migrations/` in order (`0001` through `0006`).
+- Existing project: run every file in `supabase/migrations/` in order (`0001` through `0007`).
 - Enable Email/Password auth and disable public sign-ups. Create users from the Supabase dashboard.
 
 `public/schema.sql` is a byte-identical copy used by the Settings modal's "Copy schema" helper.
@@ -115,9 +115,10 @@ Use this sequence to build and verify the application locally:
 2. Copy `.env.example` to `.env.local` and set the browser and server values.
 3. Construct the database:
    - New project: run `supabase/schema.sql`.
-   - Existing project: run `supabase/migrations/0001` through `0006` in order.
+   - Existing project: run `supabase/migrations/0001` through `0007` in order.
    - Migration `0005` adds safe invoice cancellation and usage release.
    - Migration `0006` adds cancellation/payment-reason and proof columns, credit-usage status fields, and the `billing_audit_log` table.
+   - Migration `0007` fixes the invoice usage trigger so deleting a PI works, and so cancelled/deleted PIs are removed from active credits. Run it even if you already ran `0006`.
 4. Start the API with `pnpm dev:server`, then the frontend with `pnpm dev`.
 5. Run the full verification gate before deployment:
 
@@ -174,7 +175,7 @@ lib/                     Types, config, API client, Supabase client, tax/PDF/CSV
 server/src/              Hono API (config, auth, rate limiting, routes, validation)
 server/dist/             Built API bundle (generated)
 supabase/schema.sql      Canonical schema (RLS read-only, triggers, indexes)
-supabase/migrations/     Incremental migrations 0001-0006
+supabase/migrations/     Incremental migrations 0001-0007
 public/schema.sql        Copy of the canonical schema for the UI helper
 public/_headers          Cloudflare Workers static-asset security and cache headers
 render.yaml              Render backend blueprint

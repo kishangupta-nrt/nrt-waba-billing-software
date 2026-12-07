@@ -17,7 +17,7 @@ declare
   v_usage_id text;
   v_rate numeric(10, 4);
 begin
-  if tg_op = 'delete' then
+  if tg_op = 'DELETE' then
     update monthly_credit_usage
     set invoice_id = null,
         invoice_voucher_no = null,

@@ -93,11 +93,18 @@ describe('API audit - reason and sanitization', () => {
     expect(state.calls).toHaveLength(0);
   });
 
-  it('bulk-cancels only the supplied ids with the shared reason', async () => {
+  it('bulk-cancels only the supplied ids with the shared reason and marks usage cancelled', async () => {
     state.results['invoices:select'] = {
       data: [
-        { id: 'inv_1', status: 'Sent' },
-        { id: 'inv_2', status: 'Cancelled' },
+        { id: 'inv_1', status: 'Sent', voucher_no: 'NRT/PI/26-27/00243' },
+        { id: 'inv_2', status: 'Cancelled', voucher_no: 'NRT/PI/26-27/00244' },
+      ],
+      error: null,
+    };
+    state.results['monthly_credit_usage:select'] = {
+      data: [
+        { id: 'usage_manual_1', invoice_id: 'inv_1' },
+        { id: 'usage_inv_2', invoice_id: 'inv_2' },
       ],
       error: null,
     };
@@ -108,9 +115,54 @@ describe('API audit - reason and sanitization', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { data: { cancelled: string[] } };
     expect(body.data.cancelled).toEqual(['inv_1']);
-    const update = state.calls.find((call) => call.op === 'update');
-    expect(update?.values).toEqual({ status: 'Cancelled', cancellation_reason: 'Duplicate PI' });
+    const invoiceUpdate = state.calls.find((call) => call.table === 'invoices' && call.op === 'update');
+    expect(invoiceUpdate?.values).toEqual({ status: 'Cancelled', cancellation_reason: 'Duplicate PI' });
+    const usageUpdate = state.calls.find(
+      (call) => call.table === 'monthly_credit_usage' && call.op === 'update'
+    );
+    expect(usageUpdate?.values).toMatchObject({
+      billed: false,
+      status: 'cancelled',
+      status_reason: 'Duplicate PI',
+      invoice_id: null,
+      invoice_voucher_no: 'NRT/PI/26-27/00243',
+    });
+    expect(usageUpdate?.filters.id).toEqual(
+      expect.arrayContaining(['usage_inv_1', 'usage_manual_1'])
+    );
+    expect(usageUpdate?.filters.id).not.toContain('usage_inv_2');
     expect(state.calls.some((call) => call.table === 'billing_audit_log')).toBe(true);
+  });
+
+  it('cancels a single invoice and marks its linked usage rows cancelled by id', async () => {
+    state.results['invoices:select'] = {
+      data: { id: 'inv_1', status: 'Sent', voucher_no: 'NRT/PI/26-27/00243' },
+      error: null,
+    };
+    state.results['invoices:update'] = {
+      data: { id: 'inv_1', status: 'Cancelled' },
+      error: null,
+    };
+    state.results['monthly_credit_usage:select'] = {
+      data: [{ id: 'usage_manual_1', invoice_id: 'inv_1' }],
+      error: null,
+    };
+    const res = await app.request(
+      '/api/invoices/inv_1/cancel',
+      json({ reason: 'Client requested cancellation' })
+    );
+    expect(res.status).toBe(200);
+    const usageUpdate = state.calls.find(
+      (call) => call.table === 'monthly_credit_usage' && call.op === 'update'
+    );
+    expect(usageUpdate?.values).toMatchObject({
+      status: 'cancelled',
+      invoice_id: null,
+      invoice_voucher_no: 'NRT/PI/26-27/00243',
+    });
+    expect(usageUpdate?.filters.id).toEqual(
+      expect.arrayContaining(['usage_inv_1', 'usage_manual_1'])
+    );
   });
 
   it('requires a reason for single cancellation', async () => {
@@ -147,11 +199,29 @@ describe('API audit - reason and sanitization', () => {
     expect(state.calls.some((call) => call.op === 'delete')).toBe(false);
   });
 
-  it('deletes an invoice with reason and logs the audit entry', async () => {
+  it('deletes an invoice and its auto-spawned usage row with reason and logs the audit entry', async () => {
     state.results['invoices:select'] = { data: { id: 'inv_1', voucher_no: 'NRT/PI/26-27/00001' }, error: null };
     const res = await app.request('/api/invoices/inv_1/delete', json({ reason: 'Generated in error' }));
     expect(res.status).toBe(200);
+    expect(
+      state.calls.some(
+        (call) =>
+          call.table === 'monthly_credit_usage' &&
+          call.op === 'delete' &&
+          call.filters.id === 'usage_inv_1'
+      )
+    ).toBe(true);
     expect(state.calls.some((call) => call.table === 'invoices' && call.op === 'delete')).toBe(true);
+    expect(
+      state.calls.some(
+        (call) =>
+          call.table === 'monthly_credit_usage' &&
+          call.op === 'update' &&
+          (call.values as Record<string, unknown>)?.status === 'cancelled' &&
+          (call.values as Record<string, unknown>)?.invoice_id === null &&
+          (call.values as Record<string, unknown>)?.status_reason === 'Generated in error'
+      )
+    ).toBe(true);
     expect(state.calls.some((call) => call.table === 'billing_audit_log')).toBe(true);
   });
 

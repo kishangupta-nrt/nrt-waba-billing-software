@@ -976,7 +976,7 @@ export const SingleInvoiceGenerator: React.FC<SingleInvoiceGeneratorProps> = ({
 
             <div className="flex justify-between text-slate-400">
               <span>Round Off</span>
-              <span>{calculated.roundOff >= 0 ? '+' : ''}{calculated.roundOff.toFixed(2)}</span>
+              <span>{calculated.roundOff > 0 ? '+' : ''}{calculated.roundOff.toFixed(2)}</span>
             </div>
 
             <div className="border-t border-slate-700 pt-1.5 flex justify-between font-bold text-sm text-amber-400">

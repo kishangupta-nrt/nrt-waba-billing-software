@@ -34,6 +34,14 @@ export function fail(c: Context, error: unknown) {
     }, 503);
   }
 
+  if (err.code === '55000' || /record "new" is not assigned yet/i.test(err.message || '')) {
+    return c.json({
+      success: false,
+      error: 'Database trigger sync_invoice_usage is outdated. Please run migration 0007_fix_usage_lifecycle.sql or schema.sql in Supabase SQL editor.',
+      code: err.code || '55000',
+    }, 503);
+  }
+
   if (err.code === '23505') {
     return c.json({ success: false, error: 'Duplicate record (unique constraint violated)' }, 409);
   }

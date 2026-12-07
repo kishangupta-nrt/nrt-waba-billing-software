@@ -56,23 +56,46 @@ function appendLocalAudit(entry: Omit<LocalAuditEntry, 'createdAt'>): void {
   setLocal(AUDIT_KEY, [{ ...entry, createdAt: new Date().toISOString() }, ...entries].slice(0, 500));
 }
 
-function releaseLocalUsageForInvoices(ids: string[]): void {
-  if (ids.length === 0) return;
-  const target = new Set(ids);
-  const usage = getLocal<MonthlyCreditUsage[]>(USAGE_KEY, []).map(record =>
-    record.invoice_id && target.has(record.invoice_id)
-      ? {
-          ...record,
-          invoice_id: undefined,
-          invoice_voucher_no: undefined,
-          billed: false,
-          status: 'pending' as const,
-          status_reason: undefined,
-          payment_proof_url: undefined,
-          updated_at: new Date().toISOString(),
-        }
-      : record
-  );
+function cancelLocalUsageForInvoices(cancelledInvoices: Invoice[], reason: string): void {
+  if (cancelledInvoices.length === 0) return;
+  const byId = new Map(cancelledInvoices.map(inv => [inv.id, inv]));
+  const usage = getLocal<MonthlyCreditUsage[]>(USAGE_KEY, []).map(record => {
+    const matched =
+      (record.invoice_id && byId.get(record.invoice_id)) ||
+      (record.id.startsWith('usage_') ? byId.get(record.id.slice('usage_'.length)) : undefined);
+    if (!matched) return record;
+    return {
+      ...record,
+      invoice_id: undefined,
+      invoice_voucher_no: matched.voucher_no || record.invoice_voucher_no,
+      billed: false,
+      status: 'cancelled' as const,
+      status_reason: reason,
+      payment_proof_url: undefined,
+      updated_at: new Date().toISOString(),
+    };
+  });
+  setLocal(USAGE_KEY, usage);
+}
+
+function deleteLocalUsageForInvoice(id: string, voucherNo: string | undefined, reason: string): void {
+  const autoId = `usage_${id}`;
+  const usage = getLocal<MonthlyCreditUsage[]>(USAGE_KEY, [])
+    .filter(record => record.id !== autoId)
+    .map(record =>
+      record.invoice_id === id
+        ? {
+            ...record,
+            invoice_id: undefined,
+            invoice_voucher_no: voucherNo,
+            billed: false,
+            status: 'cancelled' as const,
+            status_reason: reason,
+            payment_proof_url: undefined,
+            updated_at: new Date().toISOString(),
+          }
+        : record
+    );
   setLocal(USAGE_KEY, usage);
 }
 
@@ -180,13 +203,14 @@ export const db = {
     const idx = invoices.findIndex(i => i.id === id);
     if (idx < 0) throw new ApiError('Invoice not found', 404);
     const updated = [...invoices];
+    const targetInvoice = updated[idx];
     updated[idx] = {
-      ...updated[idx],
+      ...targetInvoice,
       status: 'Cancelled',
       cancellation_reason: reason,
     };
     setLocal(INVOICES_KEY, updated);
-    releaseLocalUsageForInvoices([id]);
+    cancelLocalUsageForInvoices([updated[idx]], reason);
     appendLocalAudit({ action: 'invoice_cancelled', entityType: 'invoice', entityId: id, reason });
     return updated[idx];
   },
@@ -197,14 +221,16 @@ export const db = {
 
     const target = Array.from(new Set(ids));
     const invoices = getLocal<Invoice[]>(INVOICES_KEY, []);
-    const cancelled: string[] = [];
+    const cancelledInvoices: Invoice[] = [];
     const updated = invoices.map(invoice => {
       if (!target.includes(invoice.id) || invoice.status === 'Cancelled') return invoice;
-      cancelled.push(invoice.id);
-      return { ...invoice, status: 'Cancelled' as const, cancellation_reason: reason };
+      const next = { ...invoice, status: 'Cancelled' as const, cancellation_reason: reason };
+      cancelledInvoices.push(next);
+      return next;
     });
+    const cancelled = cancelledInvoices.map(inv => inv.id);
     setLocal(INVOICES_KEY, updated);
-    releaseLocalUsageForInvoices(cancelled);
+    cancelLocalUsageForInvoices(cancelledInvoices, reason);
     cancelled.forEach(id =>
       appendLocalAudit({ action: 'invoice_cancelled', entityType: 'invoice', entityId: id, reason })
     );
@@ -244,9 +270,10 @@ export const db = {
       return;
     }
     requireProductionApi();
-    const invoices = getLocal<Invoice[]>(INVOICES_KEY, []).filter(i => i.id !== id);
-    setLocal(INVOICES_KEY, invoices);
-    releaseLocalUsageForInvoices([id]);
+    const allInvoices = getLocal<Invoice[]>(INVOICES_KEY, []);
+    const deleted = allInvoices.find(i => i.id === id);
+    setLocal(INVOICES_KEY, allInvoices.filter(i => i.id !== id));
+    deleteLocalUsageForInvoice(id, deleted?.voucher_no, reason);
     appendLocalAudit({ action: 'invoice_deleted', entityType: 'invoice', entityId: id, reason });
   },
 
